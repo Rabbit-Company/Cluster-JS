@@ -12,6 +12,26 @@
 		"./testing": {
 			"types": "./module/testing.d.ts",
 			"default": "./module/testing.js"
+		},
+		"./mesh": {
+			"types": "./module/mesh.d.ts",
+			"default": "./module/mesh.js"
+		},
+		"./sqlite": {
+			"types": "./module/sqlite.d.ts",
+			"default": "./module/sqlite.js"
+		},
+		"./files": {
+			"types": "./module/files.d.ts",
+			"default": "./module/files.js"
+		},
+		"./blobs": {
+			"types": "./module/blobs.d.ts",
+			"default": "./module/blobs.js"
+		},
+		"./leader": {
+			"types": "./module/leader.d.ts",
+			"default": "./module/leader.js"
 		}
 	},
 	"type": "module",
@@ -27,7 +47,7 @@
 	"scripts": {
 		"build": "bun run build.ts",
 		"test": "bun test",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "bun check"
 	},
 	"files": [
 		"module/*.js",
@@ -50,7 +70,6 @@
 		"lease"
 	],
 	"devDependencies": {
-		"@types/bun": "latest",
-		"typescript": "^5.9.3"
+		"@types/bun": "latest"
 	}
 }

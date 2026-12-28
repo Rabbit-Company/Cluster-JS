@@ -264,6 +264,73 @@ describe("a leader", () => {
 		expect(((await pending) as ClusterError).code).toBe("timeout");
 	});
 
+	test("confirms an entry it compacted itself and admits when it cannot tell", async () => {
+		const alone = await harness(undefined, { bootstrap: true });
+		await alone.advance(3000);
+		expect(alone.node.status().role).toBe("leader");
+		const term = alone.node.status().term;
+		const first = alone.store.write(Uint8Array.of(1));
+		await alone.node.confirm(first.index, first.term);
+		const second = alone.store.write(Uint8Array.of(2));
+		await alone.node.confirm(second.index, second.term);
+		await alone.node.compact(second.index);
+		expect(alone.store.snapshotIndex).toBe(second.index);
+		expect(await alone.node.confirm(first.index, term)).toEqual({ index: first.index, term, copies: 0 });
+
+		const follower = await harness(async (store) => {
+			await three(store);
+			await store.compact(3, 1, membership(0, "x", "y", "z"));
+		});
+		expect(await follower.node.confirm(3, 1)).toEqual({ index: 3, term: 1, copies: 0 });
+		const stale = await follower.node.confirm(2, 5).catch((caught: unknown) => caught);
+		expect((stale as ClusterError).code).toBe("unknown_outcome");
+		const older = await follower.node.confirm(3, 4).catch((caught: unknown) => caught);
+		expect((older as ClusterError).code).toBe("unknown_outcome");
+	});
+
+	test("drops old entries on its own and keeps the newest", async () => {
+		const alone = await harness(undefined, { bootstrap: true, keepEntries: 8 });
+		await alone.advance(3000);
+		for (let index = 0; index < 40; index += 1) {
+			alone.store.write(Uint8Array.of(index));
+			await alone.advance(25);
+		}
+		const status = alone.node.status();
+		expect(status.commitIndex).toBe(status.lastIndex);
+		expect(status.commitIndex - status.snapshotIndex).toBeGreaterThanOrEqual(8);
+		expect(status.commitIndex - status.snapshotIndex).toBeLessThanOrEqual(10);
+		expect(alone.store.snapshotIndex).toBe(status.snapshotIndex);
+
+		const kept = await harness(undefined, { bootstrap: true, keepEntries: Infinity });
+		await kept.advance(3000);
+		for (let index = 0; index < 40; index += 1) {
+			kept.store.write(Uint8Array.of(index));
+			await kept.advance(25);
+		}
+		expect(kept.node.status().snapshotIndex).toBe(0);
+		expect(() => new ClusterNode({ id: "x", store: new MemoryLogStore(), transport: { send: () => undefined }, keepEntries: 0 })).toThrow(ClusterError);
+	});
+
+	test("fails the writes that wait when it is stopped and stays quiet afterwards", async () => {
+		const h = await harness(three);
+		await h.advance(3100);
+		await h.node.receive("y", { type: "prevoteReply", term: 1, granted: true, voterTerm: 0 });
+		await h.node.receive("y", { type: "voteReply", term: 1, granted: true });
+		expect(h.node.status().role).toBe("leader");
+		const pending = h.node.propose(new Uint8Array([1])).catch((caught: unknown) => caught);
+		await h.node.stop();
+		expect(((await pending) as ClusterError).code).toBe("unknown_outcome");
+		const sent = h.sent.length;
+		await h.advance(5000);
+		await h.node.receive("y", { type: "voteReply", term: 1, granted: true });
+		expect(h.sent.length).toBe(sent);
+		expect(h.node.leaseValid()).toBe(false);
+		expect(h.events.some((event) => event.type === "halted")).toBe(false);
+		const later = await h.node.propose(new Uint8Array([2])).catch((caught: unknown) => caught);
+		expect((later as ClusterError).code).toBe("halted");
+		await h.node.stop();
+	});
+
 	test("does not manage votes when told not to", async () => {
 		const h = await harness(
 			async (store) => {

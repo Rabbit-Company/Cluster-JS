@@ -34,7 +34,8 @@ export type { MemoryLogStoreOptions } from "./memory.ts";
 export { ClusterError } from "./errors.ts";
 export type { ClusterErrorCode } from "./errors.ts";
 export { desiredVoters, quorumSize, votersOf } from "./quorum.ts";
-export { isMessage } from "./validate.ts";
+export { isConfig, isMessage } from "./validate.ts";
+export { decodeMessage, encodeMessage } from "./codec.ts";
 export type {
 	AppendMessage,
 	AppendReplyMessage,
@@ -56,8 +57,12 @@ export type {
 	PrevoteReplyMessage,
 	Role,
 	Snapshot,
+	SnapshotChunkMessage,
 	SnapshotData,
 	SnapshotMessage,
+	SnapshotPoint,
+	SnapshotReader,
+	SnapshotWriter,
 	TimeoutNowMessage,
 	Transport,
 	VoteMessage,

@@ -13,10 +13,30 @@
 - `addMember`, `removeMember` and `setMemberAddress`, with new members joining without a vote, the leader keeping the number of voters odd, and changes refused when the voters that still answer would no longer be a majority.
 - `transferLeadership` for a handover without lost writes, and `forceLeader` with a membership generation that lets a forced leader replace entries other members held as final.
 - Snapshots for members that fell too far behind, carrying the entries that are not final yet so the receiver can still undo them.
+- Snapshots in pieces for state of any size, with `openSnapshot` and `beginInstall` on a store. The leader sends one piece at a time, sends a lost piece again, keeps its log from the point where a transfer began, and goes on from the log when the member turns out to hold enough of it.
+- `keepEntries`, the number of final entries a node keeps in its log before it drops the oldest on its own, and `compact` to drop them yourself.
 - A measured wall clock offset for every member, and nodes with a large offset standing back in elections.
 - `electable` and `electionDelay` to keep a node from leading or to prefer others.
 - `LogStore`, `WitnessStore` and `Transport` interfaces, with `MemoryLogStore` and `MemoryWitnessStore` for tests.
 - Events for role, leader, commit, membership, degraded mode, snapshots, divergence and halts.
 - `ClusterError` with a code for every failure.
 - `isMessage`, the strict shape check that nodes and witnesses apply to everything they receive.
+- `encodeMessage` and `decodeMessage`, which turn messages into bytes and back without base64.
+- `subscribe` on a node, for more than one listener of its events.
+- `stop` on a node, which fails the writes that still wait and keeps the node quiet while the server shuts down.
+- `Mesh` in `@rabbit-company/cluster/mesh`, which connects the members over TLS 1.3 with one connection per pair, reconnects on its own and follows the membership of the node attached to it.
+- `generateIdentity`, a key and a self-signed certificate per member. Members pin each other by the certificate's fingerprint, stored in the membership, so no certificate authority is involved.
+- `createJoinCode` and `joinCluster`, which let a new node or witness in with a one-time code that expires and works for one identity only.
+- `request` and `handle` for requests between members with an answer, and `publish` and `subscribe` for events without one.
+- `SqliteLogStore` in `@rabbit-company/cluster/sqlite`, which keeps the log inside a SQLite database and copies its tables: triggers record the rows the leader changes, followers apply them, and writes that never became final are undone. It runs on `bun:sqlite` and `node:sqlite` next to the application's own connection.
+- `mark`, `flush` and `write` on the SQLite store, which turn the application's transactions into log entries without ever splitting one, and tell a writer whether a lost write was undone or may still become final.
+- `migrate`, `refresh` and `unlogged` on the SQLite store for schema changes.
+- Snapshots of the SQLite store that read the leader's tables a few rows at a time while it keeps taking writes, and that the receiving node keeps in a side file until it replaces its tables and its log in one transaction.
+- `FileWitnessStore`, `loadIdentity`, `readRoster` and `writeRoster` in `@rabbit-company/cluster/files`, for members that have no database of their own.
+- `ClusterBlobs` in `@rabbit-company/cluster/blobs`, which keeps a folder of files the same on every node. A file reaches as many nodes as a write needs before it is recorded, every node fetches and removes files from a list that survives restarts and acts only on final changes, reads fetch missing content from another node, and files from before the cluster are recorded without copying them.
+- `blobs: true` on the SQLite store, which keeps the index of those files in the copied table `cluster_blobs`, and `store.blobs` to reach it.
+- `copiesNeeded` on a node, the number of nodes a write must reach right now before the leader calls it safe.
+- `LeaderCalls` in `@rabbit-company/cluster/leader`, which runs a call on the leader from any member, tries it again while no leader can take it, and resolves once the caller holds what the leader wrote.
+- `RequestForwarder` and `isWriteRequest`, which hand whole HTTP requests to the leader and pass its answer back, so every member can take every request.
+- `LeaderJobs`, which runs repeating and long-running jobs only while the node leads and its lease holds, and aborts their signal the moment it stops.
 - `Simulation` in `@rabbit-company/cluster/testing`, which runs a cluster on a simulated clock and network with crashes, splits, lost and repeated messages, pauses, failing stores and drifting clocks, replays a run from its seed and checks the rules a cluster must never break.

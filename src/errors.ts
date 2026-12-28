@@ -10,8 +10,12 @@
  * - `timeout`: the entry was not confirmed in time. It may still become final later.
  * - `invalid`: the request makes no sense, such as removing a member that does not exist.
  * - `halted`: the node stopped because its store failed or its log disagrees with the cluster. Restart it.
+ * - `unreachable`: there is no connection to the member, so nothing was sent.
+ * - `refused`: the other side turned the request down, such as a join code that is wrong, used or expired.
+ * - `failed`: the other member tried to handle the request and failed.
  */
-export type ClusterErrorCode = "not_leader" | "not_ready" | "transferring" | "discarded" | "unknown_outcome" | "timeout" | "invalid" | "halted";
+export type ClusterErrorCode =
+	"not_leader" | "not_ready" | "transferring" | "discarded" | "unknown_outcome" | "timeout" | "invalid" | "halted" | "unreachable" | "refused" | "failed";
 
 /** Error thrown by every operation of this package. */
 export class ClusterError extends Error {

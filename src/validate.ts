@@ -12,7 +12,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isConfig(value: unknown): value is ClusterConfig {
+/**
+ * Tells whether a value has the exact shape of a membership.
+ *
+ * @param value - The value to check.
+ * @returns `true` when it is a well-formed membership with unique member ids.
+ */
+export function isConfig(value: unknown): value is ClusterConfig {
 	if (!isRecord(value) || !isCount(value.generation) || !Array.isArray(value.members)) return false;
 	const ids = new Set<string>();
 	for (const member of value.members as unknown[]) {
@@ -20,6 +26,7 @@ function isConfig(value: unknown): value is ClusterConfig {
 		if (member.kind !== "node" && member.kind !== "witness") return false;
 		if (typeof member.voter !== "boolean") return false;
 		if (member.address !== undefined && typeof member.address !== "string") return false;
+		if (member.fingerprint !== undefined && typeof member.fingerprint !== "string") return false;
 		ids.add(member.id);
 	}
 	return true;
@@ -75,7 +82,9 @@ export function isMessage(value: unknown): value is Message {
 				value.matchIndex >= -1 &&
 				isTime(value.sentAt) &&
 				isTime(value.wallSentAt) &&
-				isTime(value.wallAt)
+				isTime(value.wallAt) &&
+				(value.stream === undefined || isCount(value.stream)) &&
+				(value.next === undefined || (typeof value.next === "number" && Number.isSafeInteger(value.next) && value.next >= -1))
 			);
 		case "snapshot": {
 			const snapshot = value.snapshot;
@@ -92,6 +101,20 @@ export function isMessage(value: unknown): value is Message {
 				isEntries(snapshot.entries)
 			);
 		}
+		case "snapshotChunk":
+			return (
+				isCount(value.seq) &&
+				isCount(value.generation) &&
+				isTime(value.sentAt) &&
+				isTime(value.wallSentAt) &&
+				isCount(value.stream) &&
+				isCount(value.number) &&
+				isCount(value.index) &&
+				isCount(value.indexTerm) &&
+				(value.config === undefined || isConfig(value.config)) &&
+				value.data instanceof Uint8Array &&
+				typeof value.last === "boolean"
+			);
 		case "timeoutNow":
 			return true;
 		default:

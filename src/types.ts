@@ -17,6 +17,8 @@ export interface Member {
 	voter: boolean;
 	/** Where other members reach it. The core never reads it and hands it to the transport as it is. */
 	address?: string;
+	/** The fingerprint of the certificate the member proves itself with. The core never reads it, the transport pins it. */
+	fingerprint?: string;
 }
 
 /** The membership of the cluster. Every change is one entry in the log. */
@@ -65,6 +67,44 @@ export interface Snapshot {
 
 /** What a store captures for a snapshot. The node adds the membership itself. */
 export type SnapshotData = Omit<Snapshot, "config">;
+
+/** Where a snapshot that travels in pieces starts: the entry it replaces the log up to, and the membership at that entry. */
+export interface SnapshotPoint {
+	index: number;
+	term: number;
+	config: ClusterConfig;
+}
+
+/** Reads a snapshot in pieces on the leader. The entries after `index` are part of what it reads. */
+export interface SnapshotReader {
+	/** The entry the snapshot replaces the log up to. */
+	readonly index: number;
+	/** The term of that entry. */
+	readonly term: number;
+	/**
+	 * Reads the next piece. A piece is whole: the receiving store gets it exactly as it was read.
+	 *
+	 * @param maxBytes - The size to aim for. A piece may be larger when one row is.
+	 * @returns The piece, or `null` after the last one.
+	 */
+	read(maxBytes: number): Promise<Uint8Array | null>;
+	/** Frees what the reader holds. Safe to call more than once. */
+	close(): void;
+}
+
+/** Receives a snapshot in pieces on a follower. */
+export interface SnapshotWriter {
+	/** Takes the next piece, in the order the reader produced them. */
+	write(piece: Uint8Array): Promise<void>;
+	/**
+	 * Replaces the state and the log with the snapshot in one step.
+	 *
+	 * @returns The end of the log after it.
+	 */
+	finish(): Promise<{ lastIndex: number; lastTerm: number }>;
+	/** Drops everything received and leaves the store as it was. Safe to call more than once. */
+	abort(): Promise<void>;
+}
 
 /** What a store reports when it opens. */
 export interface LogState {
@@ -127,6 +167,16 @@ export interface LogStore {
 	 * so the store only records them in its log and does not apply them again.
 	 */
 	install(snapshot: Snapshot): Promise<void>;
+	/**
+	 * Starts reading a snapshot in pieces, for state that is too large to send at once. Optional, and only together
+	 * with {@link LogStore.beginInstall}. A node that finds both sends every snapshot this way.
+	 */
+	openSnapshot?(commitIndex: number): Promise<SnapshotReader>;
+	/**
+	 * Starts receiving a snapshot in pieces. Nothing of it may show before {@link SnapshotWriter.finish}, and any other
+	 * change to the store ends it as if {@link SnapshotWriter.abort} was called.
+	 */
+	beginInstall?(point: SnapshotPoint): Promise<SnapshotWriter>;
 }
 
 /** What a witness must keep across restarts. */
@@ -224,6 +274,10 @@ export interface AppendReplyMessage {
 	wallSentAt: number;
 	/** The member's wall clock when it answered. */
 	wallAt: number;
+	/** Set when this answers a piece of a snapshot: the transfer it belongs to. */
+	stream?: number;
+	/** With `stream`: the piece the member expects next, or -1 when it does not know the transfer. */
+	next?: number;
 }
 
 /** Carries a whole snapshot to a member that is too far behind. */
@@ -237,6 +291,29 @@ export interface SnapshotMessage {
 	wallSentAt: number;
 }
 
+/** Carries one piece of a snapshot that is too large to send at once. Piece 0 only announces the transfer. */
+export interface SnapshotChunkMessage {
+	type: "snapshotChunk";
+	term: number;
+	seq: number;
+	generation: number;
+	sentAt: number;
+	wallSentAt: number;
+	/** The transfer this piece belongs to. A leader never uses a number twice in one term. */
+	stream: number;
+	/** The position of the piece, from 0. */
+	number: number;
+	/** The entry the snapshot replaces the log up to. */
+	index: number;
+	/** The term of that entry. */
+	indexTerm: number;
+	/** The membership at that entry. Only on piece 0. */
+	config?: ClusterConfig;
+	data: Uint8Array;
+	/** Whether the snapshot is complete with this piece. */
+	last: boolean;
+}
+
 /** Tells a member to start an election at once, when the leader hands over. */
 export interface TimeoutNowMessage {
 	type: "timeoutNow";
@@ -245,7 +322,15 @@ export interface TimeoutNowMessage {
 
 /** Every message members exchange. */
 export type Message =
-	PrevoteMessage | PrevoteReplyMessage | VoteMessage | VoteReplyMessage | AppendMessage | AppendReplyMessage | SnapshotMessage | TimeoutNowMessage;
+	| PrevoteMessage
+	| PrevoteReplyMessage
+	| VoteMessage
+	| VoteReplyMessage
+	| AppendMessage
+	| AppendReplyMessage
+	| SnapshotMessage
+	| SnapshotChunkMessage
+	| TimeoutNowMessage;
 
 /**
  * Carries messages between members.
@@ -297,6 +382,8 @@ export interface ClusterStatus {
 	/** How far this node's wall clock is from the leader's, in milliseconds, when it is known. */
 	clockOffset?: number;
 	config: ClusterConfig;
+	/** The entry that set this membership, or 0. */
+	configIndex: number;
 	members: MemberStatus[];
 }
 

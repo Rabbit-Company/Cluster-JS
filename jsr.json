@@ -3,7 +3,12 @@
 	"version": "0.1.0",
 	"exports": {
 		".": "./src/cluster.ts",
-		"./testing": "./src/testing.ts"
+		"./testing": "./src/testing.ts",
+		"./mesh": "./src/mesh.ts",
+		"./sqlite": "./src/sqlite.ts",
+		"./files": "./src/files.ts",
+		"./blobs": "./src/blobs.ts",
+		"./leader": "./src/leader.ts"
 	},
 	"publish": {
 		"include": ["LICENSE", "README.md", "src/**/*.ts"]

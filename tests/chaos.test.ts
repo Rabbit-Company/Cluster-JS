@@ -22,6 +22,7 @@ const profiles: Array<{ name: string; node: SimulationOptions["node"]; network: 
 	},
 	{ name: "three copies and rare faults", node: { electionTimeout: 1000, heartbeatInterval: 200, minCopies: 3 }, network: {}, faultEvery: 2500 },
 	{ name: "only broken links and restarts", node: {}, network: {}, faultEvery: 1500, faults: ["partition", "crash"] },
+	{ name: "a log that keeps few entries", node: { keepEntries: 12, maxBatchBytes: 48 }, network: {}, faultEvery: 900 },
 ];
 
 const seeds = Number(process.env.CLUSTER_CHAOS_SEEDS ?? 6);
@@ -33,7 +34,14 @@ describe("a cluster under random faults", () => {
 			test(`${shape.name}, ${profile.name}`, async () => {
 				let confirmed = 0;
 				for (let seed = firstSeed; seed < firstSeed + seeds; seed += 1) {
-					const sim = new Simulation({ seed, nodes: shape.nodes, witnesses: shape.witnesses, node: profile.node, network: profile.network });
+					const sim = new Simulation({
+						seed,
+						nodes: shape.nodes,
+						witnesses: shape.witnesses,
+						node: profile.node,
+						network: profile.network,
+						streamSnapshots: seed % 2 === 0,
+					});
 					await sim.start();
 					try {
 						await sim.chaos(

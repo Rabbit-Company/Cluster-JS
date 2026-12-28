@@ -19,7 +19,10 @@ import type {
 	PrevoteReplyMessage,
 	Role,
 	Snapshot,
+	SnapshotChunkMessage,
 	SnapshotMessage,
+	SnapshotReader,
+	SnapshotWriter,
 	TimeoutNowMessage,
 	Transport,
 	VoteMessage,
@@ -41,6 +44,8 @@ export interface ClusterNodeOptions {
 	random?: () => number;
 	/** Where other members reach this node. Stored in the membership when the node starts a new cluster. */
 	address?: string;
+	/** The fingerprint of this node's certificate. Stored in the membership when the node starts a new cluster. */
+	fingerprint?: string;
 	/** Start a new cluster with this node as its only member, when the store is empty. A node that joins leaves it off. */
 	bootstrap?: boolean;
 	/** Milliseconds between heartbeats. Default: 250. */
@@ -60,6 +65,11 @@ export interface ClusterNodeOptions {
 	confirmTimeout?: number;
 	/** The most data, in bytes, one message carries. Default: 1 MiB. */
 	maxBatchBytes?: number;
+	/**
+	 * How many final entries the node keeps in its log for members that fall behind. It drops older ones on its own,
+	 * and a member that needs them gets a snapshot. `Infinity` keeps everything until you call `compact`. Default: 10000.
+	 */
+	keepEntries?: number;
 	/** How many unanswered messages with entries the leader keeps in flight for one member. Default: 64. */
 	maxInflight?: number;
 	/** How far, in milliseconds, this node's wall clock may be from the leader's before it stands back in elections. Default: 5000. */
@@ -95,7 +105,32 @@ interface Peer {
 	needsSnapshot: boolean;
 	snapshot: Snapshot | null;
 	snapshotSentAt: number;
+	stream: Stream | null;
 	clockOffset?: number;
+}
+
+interface Stream {
+	id: number;
+	reader: SnapshotReader;
+	config: ClusterConfig;
+	number: number;
+	data: Uint8Array;
+	last: boolean;
+	firstSeq: number;
+	sentAt: number;
+}
+
+interface Install {
+	from: string;
+	term: number;
+	stream: number;
+	next: number;
+	index: number;
+	indexTerm: number;
+	config: ClusterConfig;
+	forced: boolean;
+	lost: Entry[] | null;
+	writer: SnapshotWriter;
 }
 
 interface Waiter {
@@ -116,6 +151,7 @@ interface Transfer {
 }
 
 const EMPTY_CONFIG: ClusterConfig = { generation: 0, members: [] };
+const EMPTY_BYTES = new Uint8Array(0);
 
 const defaultClock: Clock = { now: () => performance.now(), wall: () => Date.now() };
 
@@ -141,13 +177,16 @@ export class ClusterNode {
 	readonly #soloTimeout: number;
 	readonly #confirmTimeout: number;
 	readonly #maxBatchBytes: number;
+	readonly #keepEntries: number;
 	readonly #maxInflight: number;
 	readonly #maxClockOffset: number;
 	readonly #manageVoters: boolean;
 
 	#queue: Promise<void> = Promise.resolve();
+	readonly #listeners = new Set<(event: ClusterEvent) => void>();
 	#started = false;
 	#halted: ClusterError | null = null;
+	#stopped = false;
 
 	#role: Role = "follower";
 	#term = 0;
@@ -177,6 +216,9 @@ export class ClusterNode {
 	#transfer: Transfer | null = null;
 	#waiters: Waiter[] = [];
 	#lastWaiterSweep = 0;
+	#streamId = 0;
+	#install: Install | null = null;
+	#installed: { from: string; term: number; stream: number; number: number } | null = null;
 
 	/**
 	 * Creates a node. Call {@link start} before anything else.
@@ -200,6 +242,7 @@ export class ClusterNode {
 		this.#soloTimeout = options.soloTimeout === Infinity ? Infinity : positive(options.soloTimeout, 2000, "soloTimeout");
 		this.#confirmTimeout = positive(options.confirmTimeout, 30_000, "confirmTimeout");
 		this.#maxBatchBytes = positive(options.maxBatchBytes, 1024 * 1024, "maxBatchBytes");
+		this.#keepEntries = options.keepEntries === Infinity ? Infinity : positive(options.keepEntries, 10_000, "keepEntries");
 		this.#maxInflight = Math.floor(positive(options.maxInflight, 64, "maxInflight"));
 		this.#maxClockOffset = positive(options.maxClockOffset, 5000, "maxClockOffset");
 		this.#manageVoters = options.manageVoters ?? true;
@@ -230,6 +273,7 @@ export class ClusterNode {
 			if (this.#config.members.length === 0 && this.#lastIndex === 0 && this.#options.bootstrap) {
 				const member: Member = { id: this.id, kind: "node", voter: true };
 				if (this.#options.address !== undefined) member.address = this.#options.address;
+				if (this.#options.fingerprint !== undefined) member.fingerprint = this.#options.fingerprint;
 				const entries = await this.#store.appendLocal(this.#term, [{ kind: "config", config: { generation: 0, members: [member] } }]);
 				this.#noteEntries(entries);
 			}
@@ -244,8 +288,23 @@ export class ClusterNode {
 		});
 	}
 
+	/**
+	 * Stops the node for good. Writes that still wait fail with `unknown_outcome`, `tick` and `receive` do nothing
+	 * from then on, and every other call fails with `halted`. Call it before you close the store. To run again,
+	 * make a new node on the same store.
+	 */
+	stop(): Promise<void> {
+		const result = this.#queue.then(() => {
+			this.#stopped = true;
+			if (!this.#halted) this.#shut(new ClusterError("halted", "The node was stopped"));
+		});
+		this.#queue = result;
+		return result;
+	}
+
 	/** Lets the node check its timers. Call it every 20 to 50 milliseconds. */
 	tick(): Promise<void> {
+		if (this.#stopped) return Promise.resolve();
 		return this.#run(() => this.#onTick(this.#clock.now()));
 	}
 
@@ -256,6 +315,7 @@ export class ClusterNode {
 	 * @param message - The message. Anything that is not a well-formed message is dropped.
 	 */
 	receive(from: string, message: Message): Promise<void> {
+		if (this.#stopped) return Promise.resolve();
 		return this.#run(() => this.#onMessage(from, message, this.#clock.now()));
 	}
 
@@ -294,7 +354,13 @@ export class ClusterNode {
 		const waiting = await this.#run(async () => {
 			const now = this.#clock.now();
 			if (this.#role === "leader") await this.#refreshTail(now);
-			if (index <= this.#snapshotIndex) return { promise: Promise.resolve<Confirmation>({ index, term, copies: 0 }) };
+			if (index <= this.#snapshotIndex) {
+				const kept = (index === this.#snapshotIndex && term === this.#snapshotTerm) || (this.#role === "leader" && term === this.#term);
+				if (kept) return { promise: Promise.resolve<Confirmation>({ index, term, copies: 0 }) };
+				throw new ClusterError("unknown_outcome", `Entry ${index} is no longer in the log, so this node cannot tell whether it became final`, {
+					leaderId: this.#leaderId,
+				});
+			}
 			const found = index > this.#lastIndex ? undefined : await this.#termAt(index);
 			if (found !== term) {
 				throw new ClusterError("discarded", `Entry ${index} of term ${term} is not in the log of this node`, { leaderId: this.#leaderId });
@@ -308,17 +374,40 @@ export class ClusterNode {
 	}
 
 	/**
+	 * How many nodes must hold a write right now before the leader calls it safe, counting the leader itself. It is
+	 * `minCopies`, or fewer once nodes that used to answer have been silent for `soloTimeout`. Whatever keeps data
+	 * outside the log, such as files, can hold its writes to the same rule.
+	 */
+	get copiesNeeded(): number {
+		return Math.min(this.#minCopies, this.#reachableCopies(this.#clock.now()));
+	}
+
+	/**
+	 * Calls a listener for every event from now on, next to `onEvent`.
+	 *
+	 * @param listener - Called for every event. What it throws is ignored.
+	 * @returns A function that stops the calls.
+	 */
+	subscribe(listener: (event: ClusterEvent) => void): () => void {
+		this.#listeners.add(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
+	}
+
+	/**
 	 * Adds a member, without a vote at first. The leader gives it a vote once it has caught up, if that keeps the voters odd.
 	 *
-	 * @param member - The id, the kind and the address of the new member.
+	 * @param member - The id, the kind, the address and the certificate fingerprint of the new member.
 	 * @throws {ClusterError} `not_leader`, `not_ready` while another change is in flight, or `invalid` for an id that exists.
 	 */
-	async addMember(member: { id: string; kind: MemberKind; address?: string }): Promise<void> {
+	async addMember(member: { id: string; kind: MemberKind; address?: string; fingerprint?: string }): Promise<void> {
 		await this.#changeMembership((config) => {
 			if (!member.id) throw new ClusterError("invalid", "A member needs an id");
 			if (config.members.some((existing) => existing.id === member.id)) throw new ClusterError("invalid", `Member ${member.id} already exists`);
 			const added: Member = { id: member.id, kind: member.kind, voter: false };
 			if (member.address !== undefined) added.address = member.address;
+			if (member.fingerprint !== undefined) added.fingerprint = member.fingerprint;
 			config.members.push(added);
 		});
 	}
@@ -400,6 +489,7 @@ export class ClusterNode {
 			if (!self) {
 				const member: Member = { id: this.id, kind: "node", voter: true };
 				if (this.#options.address !== undefined) member.address = this.#options.address;
+				if (this.#options.fingerprint !== undefined) member.fingerprint = this.#options.fingerprint;
 				members.push(member);
 			}
 			if (this.#role === "leader") this.#leaveLeadership("Leadership was forced again");
@@ -415,18 +505,7 @@ export class ClusterNode {
 	 * @param index - The last entry to drop.
 	 */
 	compact(index: number): Promise<void> {
-		return this.#run(async () => {
-			const upTo = Math.min(index, this.#commitIndex);
-			if (upTo <= this.#snapshotIndex) return;
-			const term = await this.#termAt(upTo);
-			if (term === undefined) return;
-			const config = this.#configAt(upTo);
-			await this.#store.compact(upTo, term, cloneConfig(config));
-			this.#snapshotIndex = upTo;
-			this.#snapshotTerm = term;
-			const later = this.#configs.filter((item) => item.index > upTo);
-			this.#configs = [{ index: upTo, config }, ...later];
-		});
+		return this.#run(() => this.#compactTo(index));
 	}
 
 	/** Whether this node leads and its lease has not run out. Only then may it act for the cluster on its own. */
@@ -463,6 +542,7 @@ export class ClusterNode {
 			leaseValid: this.#leaseValidAt(now),
 			degraded: leading && this.#degraded,
 			config: cloneConfig(this.#config),
+			configIndex: this.#configIndex,
 			members,
 		};
 		if (this.#clockOffset !== undefined && !leading) status.clockOffset = this.#clockOffset;
@@ -507,19 +587,30 @@ export class ClusterNode {
 		if (this.#halted) return this.#halted;
 		const halted =
 			error instanceof ClusterError && error.code === "halted" ? error : new ClusterError("halted", "The node stopped after a failure", { cause: error });
+		this.#shut(halted);
+		this.#emit({ type: "halted", error: halted.cause ?? halted });
+		return halted;
+	}
+
+	#shut(halted: ClusterError): void {
 		this.#halted = halted;
 		this.#failWaiters(() => new ClusterError("unknown_outcome", "The node stopped before the entry was confirmed"));
 		this.#transfer?.reject(new ClusterError("unknown_outcome", "The node stopped during the handover"));
 		this.#transfer = null;
-		this.#emit({ type: "halted", error: halted.cause ?? halted });
-		return halted;
+		for (const peer of this.#peers.values()) this.#closeStream(peer);
+		const install = this.#install;
+		this.#install = null;
+		if (install) void install.writer.abort().catch(() => undefined);
 	}
 
 	#emit(event: ClusterEvent): void {
 		try {
 			this.#options.onEvent?.(event);
-		} catch {
-			return;
+		} catch {}
+		for (const listener of this.#listeners) {
+			try {
+				listener(event);
+			} catch {}
 		}
 	}
 
@@ -532,7 +623,45 @@ export class ClusterNode {
 	}
 
 	async #saveHardState(leading: boolean): Promise<void> {
+		await this.#abortInstall();
 		await this.#store.saveHardState({ term: this.#term, votedFor: this.#votedFor, leading });
+	}
+
+	async #compactTo(index: number): Promise<void> {
+		let upTo = Math.min(index, this.#commitIndex);
+		for (const peer of this.#peers.values()) {
+			if (peer.stream) upTo = Math.min(upTo, peer.stream.reader.index);
+		}
+		if (upTo <= this.#snapshotIndex) return;
+		const term = await this.#termAt(upTo);
+		if (term === undefined) return;
+		const config = this.#configAt(upTo);
+		await this.#store.compact(upTo, term, cloneConfig(config));
+		this.#snapshotIndex = upTo;
+		this.#snapshotTerm = term;
+		const later = this.#configs.filter((item) => item.index > upTo);
+		this.#configs = [{ index: upTo, config }, ...later];
+	}
+
+	async #trim(): Promise<void> {
+		if (this.#install || this.#commitIndex - this.#snapshotIndex <= this.#keepEntries + Math.ceil(this.#keepEntries / 4)) return;
+		await this.#compactTo(this.#commitIndex - this.#keepEntries);
+	}
+
+	async #abortInstall(): Promise<void> {
+		const install = this.#install;
+		if (!install) return;
+		this.#install = null;
+		await install.writer.abort();
+	}
+
+	#closeStream(peer: Peer): void {
+		const stream = peer.stream;
+		if (!stream) return;
+		peer.stream = null;
+		try {
+			stream.reader.close();
+		} catch {}
 	}
 
 	async #termAt(index: number): Promise<number | undefined> {
@@ -729,6 +858,7 @@ export class ClusterNode {
 	async #onTick(now: number): Promise<void> {
 		if (!this.#started) return;
 		this.#sweepWaiters(now);
+		await this.#trim();
 		if (this.#role === "leader") {
 			if (now >= this.#quorumContact(now) + this.#electionTimeout) {
 				await this.#becomeFollower(this.#term, now, "The leader lost contact with most voters");
@@ -743,6 +873,7 @@ export class ClusterNode {
 			return;
 		}
 		if (now >= this.#electionDeadline) {
+			await this.#abortInstall();
 			this.#resetElectionDeadline(now);
 			if (this.#canStand()) await this.#startPrevote(now);
 		}
@@ -765,6 +896,8 @@ export class ClusterNode {
 				return await this.#onAppendReply(from, message, now);
 			case "snapshot":
 				return await this.#onSnapshot(from, message, now);
+			case "snapshotChunk":
+				return await this.#onSnapshotChunk(from, message, now);
 			case "timeoutNow":
 				return await this.#onTimeoutNow(from, message, now);
 		}
@@ -891,6 +1024,7 @@ export class ClusterNode {
 			needsSnapshot: false,
 			snapshot: null,
 			snapshotSentAt: -Infinity,
+			stream: null,
 		};
 	}
 
@@ -901,7 +1035,11 @@ export class ClusterNode {
 			wanted.add(member.id);
 			if (!this.#peers.has(member.id)) this.#peers.set(member.id, this.#newPeer(member, now, false));
 		}
-		for (const id of [...this.#peers.keys()]) if (!wanted.has(id)) this.#peers.delete(id);
+		for (const [id, peer] of [...this.#peers]) {
+			if (wanted.has(id)) continue;
+			this.#closeStream(peer);
+			this.#peers.delete(id);
+		}
 	}
 
 	async #lead(now: number, first: EntryBody[]): Promise<void> {
@@ -928,6 +1066,7 @@ export class ClusterNode {
 	}
 
 	#leaveLeadership(reason: string): void {
+		for (const peer of this.#peers.values()) this.#closeStream(peer);
 		this.#peers = new Map();
 		this.#checkpoints = [];
 		if (this.#degraded) {
@@ -1052,6 +1191,10 @@ export class ClusterNode {
 	}
 
 	async #replicateSnapshot(peer: Peer, now: number, heartbeat: boolean): Promise<void> {
+		if (this.#store.openSnapshot && this.#store.beginInstall) {
+			await this.#replicateStream(peer, now, heartbeat);
+			return;
+		}
 		if (peer.snapshot && peer.snapshot.index + peer.snapshot.entries.length < this.#snapshotIndex) peer.snapshot = null;
 		if (!peer.snapshot) {
 			const captured = await this.#store.snapshot(this.#commitIndex);
@@ -1076,6 +1219,77 @@ export class ClusterNode {
 			return;
 		}
 		if (heartbeat) this.#send(peer.id, this.#appendMessage(peer, now, this.#lastIndex, this.#lastTerm, []));
+	}
+
+	async #replicateStream(peer: Peer, now: number, heartbeat: boolean): Promise<void> {
+		const silent = now - peer.lastSeen >= this.#electionTimeout * 2;
+		if (silent) this.#closeStream(peer);
+		if (!peer.stream && !silent) {
+			const reader = await this.#store.openSnapshot!(this.#commitIndex);
+			this.#streamId += 1;
+			peer.stream = {
+				id: this.#streamId,
+				reader,
+				config: cloneConfig(this.#configAt(reader.index)),
+				number: 0,
+				data: EMPTY_BYTES,
+				last: false,
+				firstSeq: 0,
+				sentAt: now,
+			};
+			this.#sendChunk(peer, peer.stream, now, true);
+			return;
+		}
+		if (peer.stream && now - peer.stream.sentAt >= this.#electionTimeout / 2) {
+			this.#sendChunk(peer, peer.stream, now, false);
+			return;
+		}
+		if (heartbeat) this.#send(peer.id, this.#appendMessage(peer, now, this.#lastIndex, this.#lastTerm, []));
+	}
+
+	#sendChunk(peer: Peer, stream: Stream, now: number, first: boolean): void {
+		peer.seq += 1;
+		peer.lastSent = now;
+		stream.sentAt = now;
+		if (first) stream.firstSeq = peer.seq;
+		const message: SnapshotChunkMessage = {
+			type: "snapshotChunk",
+			term: this.#term,
+			seq: peer.seq,
+			generation: this.#config.generation,
+			sentAt: now,
+			wallSentAt: this.#clock.wall(),
+			stream: stream.id,
+			number: stream.number,
+			index: stream.reader.index,
+			indexTerm: stream.reader.term,
+			data: stream.data,
+			last: stream.last,
+		};
+		if (stream.number === 0) message.config = stream.config;
+		this.#send(peer.id, message);
+	}
+
+	async #advanceStream(peer: Peer, message: AppendReplyMessage, now: number): Promise<void> {
+		const stream = peer.stream;
+		if (!stream || message.stream !== stream.id || message.seq < stream.firstSeq) return;
+		if (message.next !== stream.number + 1 || stream.last) {
+			this.#closeStream(peer);
+			return;
+		}
+		let data: Uint8Array | null;
+		try {
+			data = await stream.reader.read(this.#maxBatchBytes);
+		} catch (error) {
+			this.#closeStream(peer);
+			if (error instanceof ClusterError && error.code !== "halted") return;
+			throw error;
+		}
+		await this.#refreshTail(now);
+		stream.number += 1;
+		stream.data = data ?? EMPTY_BYTES;
+		stream.last = data === null;
+		this.#sendChunk(peer, stream, now, true);
 	}
 
 	async #onAppendReply(from: string, message: AppendReplyMessage, now: number): Promise<void> {
@@ -1103,6 +1317,11 @@ export class ClusterNode {
 					peer.needsSnapshot = false;
 					peer.next = peer.match + 1;
 				}
+				if (peer.needsSnapshot && peer.stream && peer.match >= peer.stream.reader.index) {
+					this.#closeStream(peer);
+					peer.needsSnapshot = false;
+					peer.next = peer.match + 1;
+				}
 			}
 			await this.#advanceCommit();
 			this.#updateDegraded(now);
@@ -1113,6 +1332,22 @@ export class ClusterNode {
 			return;
 		}
 
+		if (peer.kind === "node" && peer.needsSnapshot && this.#store.openSnapshot) {
+			if (message.stream !== undefined) {
+				await this.#advanceStream(peer, message, now);
+				return;
+			}
+			if (peer.stream) return;
+			if (message.matchIndex >= this.#snapshotIndex && message.seq >= peer.resetSeq) {
+				peer.needsSnapshot = false;
+				peer.probe = 0;
+				peer.next = Math.max(peer.match, message.matchIndex) + 1;
+				peer.resetSeq = peer.seq + 1;
+				peer.inflight = [];
+			}
+			await this.#replicate(peer, now, false);
+			return;
+		}
 		if (peer.kind === "witness" || peer.needsSnapshot || message.seq < peer.resetSeq) return;
 		if (message.matchIndex < 0) {
 			peer.needsSnapshot = true;
@@ -1132,7 +1367,13 @@ export class ClusterNode {
 		}
 	}
 
-	#reply(to: string, message: AppendMessage | SnapshotMessage, success: boolean, matchIndex: number): void {
+	#reply(
+		to: string,
+		message: AppendMessage | SnapshotMessage | SnapshotChunkMessage,
+		success: boolean,
+		matchIndex: number,
+		piece?: { stream: number; next: number },
+	): void {
 		const reply: AppendReplyMessage = {
 			type: "appendReply",
 			term: this.#term,
@@ -1143,6 +1384,10 @@ export class ClusterNode {
 			wallSentAt: message.wallSentAt,
 			wallAt: this.#clock.wall(),
 		};
+		if (piece) {
+			reply.stream = piece.stream;
+			reply.next = piece.next;
+		}
 		this.#send(to, reply);
 	}
 
@@ -1168,6 +1413,13 @@ export class ClusterNode {
 		const forced = message.generation > this.#config.generation;
 		if (!(await this.#acceptLeader(from, message.term, message.generation, now))) return;
 		if (message.clockOffset !== undefined) this.#clockOffset = message.clockOffset;
+		if (this.#install) {
+			if (message.entries.length === 0) {
+				this.#reply(from, message, false, this.#lastIndex);
+				return;
+			}
+			await this.#abortInstall();
+		}
 
 		let prevIndex = message.prevIndex;
 		let entries = message.entries;
@@ -1258,6 +1510,7 @@ export class ClusterNode {
 		}
 		const forced = message.generation > this.#config.generation;
 		if (!(await this.#acceptLeader(from, message.term, message.generation, now))) return;
+		await this.#abortInstall();
 		const snapshot = message.snapshot;
 		const end = snapshot.index + snapshot.entries.length;
 		for (let i = 0; i < snapshot.entries.length; i += 1) {
@@ -1289,6 +1542,114 @@ export class ClusterNode {
 		if (this.#store.commit) await this.#store.commit(commitIndex);
 		this.#emit({ type: "commit", index: commitIndex });
 		this.#reply(from, message, true, end);
+	}
+
+	async #onSnapshotChunk(from: string, message: SnapshotChunkMessage, now: number): Promise<void> {
+		if (message.term < this.#term) {
+			this.#reply(from, message, false, this.#lastIndex);
+			return;
+		}
+		const forced = message.generation > this.#config.generation;
+		if (!(await this.#acceptLeader(from, message.term, message.generation, now))) return;
+		if (!this.#store.beginInstall) return;
+		const piece = { stream: message.stream, next: -1 };
+
+		let install = this.#install;
+		if (install && (install.from !== from || install.term !== message.term || install.stream !== message.stream)) {
+			await this.#abortInstall();
+			install = null;
+		}
+		if (!install) {
+			const done = this.#installed;
+			if (done && done.from === from && done.term === message.term && done.stream === message.stream && done.number === message.number) {
+				piece.next = message.number + 1;
+				this.#reply(from, message, true, this.#lastIndex, piece);
+				return;
+			}
+			if (message.number !== 0 || !message.config) {
+				this.#reply(from, message, false, this.#lastIndex, piece);
+				return;
+			}
+			const held = message.index <= this.#commitIndex || (message.index <= this.#lastIndex && (await this.#termAt(message.index)) === message.indexTerm);
+			if (!forced && held) {
+				piece.next = 0;
+				this.#reply(from, message, true, message.index, piece);
+				return;
+			}
+			let lost: Entry[] | null = null;
+			if (forced && this.#lastIndex > this.#snapshotIndex) {
+				lost = await this.#store.entries(this.#snapshotIndex + 1, this.#lastIndex, Number.MAX_SAFE_INTEGER);
+			}
+			const config = cloneConfig(message.config);
+			const writer = await this.#store.beginInstall({ index: message.index, term: message.indexTerm, config: cloneConfig(config) });
+			this.#install = {
+				from,
+				term: message.term,
+				stream: message.stream,
+				next: 1,
+				index: message.index,
+				indexTerm: message.indexTerm,
+				config,
+				forced,
+				lost,
+				writer,
+			};
+			piece.next = 1;
+			this.#reply(from, message, false, this.#lastIndex, piece);
+			return;
+		}
+
+		if (message.number !== install.next) {
+			piece.next = install.next;
+			this.#reply(from, message, false, this.#lastIndex, piece);
+			return;
+		}
+
+		let tail: { lastIndex: number; lastTerm: number };
+		try {
+			if (!message.last) {
+				await install.writer.write(message.data);
+				install.next += 1;
+				piece.next = install.next;
+				this.#reply(from, message, false, this.#lastIndex, piece);
+				return;
+			}
+			if (install.lost) {
+				this.#emit({ type: "diverged", from: this.#snapshotIndex + 1, to: this.#lastIndex, final: Math.max(0, this.#commitIndex - this.#snapshotIndex) });
+				if (this.#options.onDiverged) await this.#options.onDiverged(install.lost);
+			}
+			tail = await install.writer.finish();
+		} catch (error) {
+			this.#install = null;
+			await install.writer.abort().catch(() => undefined);
+			if (!(error instanceof ClusterError) || error.code !== "failed") throw error;
+			this.#reply(from, message, false, this.#lastIndex, piece);
+			return;
+		}
+
+		this.#install = null;
+		this.#installed = { from, term: message.term, stream: message.stream, number: message.number };
+		const commitIndex = install.forced ? install.index : Math.max(install.index, Math.min(this.#commitIndex, tail.lastIndex));
+		this.#snapshotIndex = install.index;
+		this.#snapshotTerm = install.indexTerm;
+		this.#lastIndex = install.index;
+		this.#lastTerm = install.indexTerm;
+		this.#commitIndex = commitIndex;
+		this.#configs = [{ index: install.index, config: cloneConfig(install.config) }];
+		this.#failWaiters(() => new ClusterError("unknown_outcome", "The node was reset from a snapshot before the entry was confirmed"));
+		this.#emit({ type: "snapshot", index: install.index });
+		this.#emit({ type: "config", config: cloneConfig(install.config), index: install.index });
+		let next = install.index + 1;
+		while (next <= tail.lastIndex) {
+			const batch = await this.#store.entries(next, tail.lastIndex, this.#maxBatchBytes);
+			if (batch.length === 0) break;
+			this.#noteEntries(batch);
+			next = batch[batch.length - 1]!.index + 1;
+		}
+		if (this.#store.commit) await this.#store.commit(commitIndex);
+		this.#emit({ type: "commit", index: commitIndex });
+		piece.next = message.number + 1;
+		this.#reply(from, message, true, this.#lastIndex, piece);
 	}
 
 	#configSettled(): boolean {

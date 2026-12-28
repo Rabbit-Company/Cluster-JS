@@ -32,6 +32,9 @@ import type {
 	Message,
 	Snapshot,
 	SnapshotData,
+	SnapshotPoint,
+	SnapshotReader,
+	SnapshotWriter,
 	WitnessState,
 	WitnessStore,
 } from "./types.ts";
@@ -65,6 +68,8 @@ export interface SimulationOptions {
 	network?: NetworkOptions;
 	/** Milliseconds between two ticks of a member. Default: 25. */
 	tickInterval?: number;
+	/** Whether the stores of the nodes send snapshots in pieces. Default: `false`. */
+	streamSnapshots?: boolean;
 }
 
 /** One write the simulation sent, and what became of it. */
@@ -126,8 +131,24 @@ export class SimulationError extends Error {
 class InjectedFault extends Error {}
 
 class FaultyStore implements LogStore {
-	readonly inner = new MemoryLogStore();
+	readonly inner: MemoryLogStore;
 	#armed: { remaining: number; when: "before" | "after" } | null = null;
+	openSnapshot?: (commitIndex: number) => Promise<SnapshotReader>;
+	beginInstall?: (point: SnapshotPoint) => Promise<SnapshotWriter>;
+
+	constructor(streamed: boolean) {
+		this.inner = new MemoryLogStore({ streamed });
+		if (!streamed) return;
+		this.openSnapshot = (commitIndex) => this.inner.openSnapshot!(commitIndex);
+		this.beginInstall = async (point) => {
+			const writer = await this.#guard(() => this.inner.beginInstall!(point));
+			return {
+				write: (piece) => this.#guard(() => writer.write(piece)),
+				finish: () => this.#guard(() => writer.finish()),
+				abort: () => writer.abort(),
+			};
+		};
+	}
 
 	arm(remaining: number, when: "before" | "after"): void {
 		this.#armed = { remaining, when };
@@ -843,7 +864,7 @@ export class Simulation {
 			leading: false,
 		};
 		if (kind === "node") {
-			member.log = new FaultyStore();
+			member.log = new FaultyStore(this.#options.streamSnapshots === true);
 		} else {
 			member.record = new WatchedWitnessStore((before, after) => {
 				if (!before) return;
