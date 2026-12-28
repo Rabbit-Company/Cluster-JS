@@ -70,8 +70,11 @@ export type SnapshotData = Omit<Snapshot, "config">;
 
 /** Where a snapshot that travels in pieces starts: the entry it replaces the log up to, and the membership at that entry. */
 export interface SnapshotPoint {
+	/** The entry the snapshot replaces the log up to. */
 	index: number;
+	/** The term of that entry. */
 	term: number;
+	/** The membership at that entry. */
 	config: ClusterConfig;
 }
 
@@ -203,20 +206,25 @@ export interface WitnessStore {
 
 /** Asks whether a member would vote for the sender, without changing anything. */
 export interface PrevoteMessage {
+	/** The kind of message. */
 	type: "prevote";
 	/** The term the sender would start. */
 	term: number;
 	/** The generation of the sender's membership. */
 	generation: number;
+	/** The last entry in the sender's log. */
 	lastIndex: number;
+	/** The term of that entry. */
 	lastTerm: number;
 }
 
 /** Answers a {@link PrevoteMessage}. */
 export interface PrevoteReplyMessage {
+	/** The kind of message. */
 	type: "prevoteReply";
 	/** The term from the question. */
 	term: number;
+	/** Whether the member would vote for the sender. */
 	granted: boolean;
 	/** The term the answering member is in. */
 	voterTerm: number;
@@ -224,11 +232,15 @@ export interface PrevoteReplyMessage {
 
 /** Asks for a vote. */
 export interface VoteMessage {
+	/** The kind of message. */
 	type: "vote";
+	/** The term the sender wants to lead. */
 	term: number;
 	/** The generation of the sender's membership. */
 	generation: number;
+	/** The last entry in the sender's log. */
 	lastIndex: number;
+	/** The term of that entry. */
 	lastTerm: number;
 	/** Set when the leader itself asked the sender to take over, so members vote even though they still hear the leader. */
 	transfer: boolean;
@@ -236,19 +248,27 @@ export interface VoteMessage {
 
 /** Answers a {@link VoteMessage}. */
 export interface VoteReplyMessage {
+	/** The kind of message. */
 	type: "voteReply";
+	/** The term the answering member is in. */
 	term: number;
+	/** Whether the member gave its vote. */
 	granted: boolean;
 }
 
 /** Carries entries from the leader, or only its heartbeat. A witness gets the leader's position in `prevIndex` and `prevTerm`. */
 export interface AppendMessage {
+	/** The kind of message. */
 	type: "append";
+	/** The leader's term. */
 	term: number;
 	/** Counts the leader's messages to this member, so answers can be matched. */
 	seq: number;
+	/** The entry right before the ones in `entries`. */
 	prevIndex: number;
+	/** The term of that entry. */
 	prevTerm: number;
+	/** The entries that follow `prevIndex`. Empty for a heartbeat. */
 	entries: Entry[];
 	/** How far the log is final. */
 	commit: number;
@@ -264,13 +284,19 @@ export interface AppendMessage {
 
 /** Answers an {@link AppendMessage} or a {@link SnapshotMessage}. */
 export interface AppendReplyMessage {
+	/** The kind of message. */
 	type: "appendReply";
+	/** The term the answering member is in. */
 	term: number;
+	/** The `seq` of the message this answers. */
 	seq: number;
+	/** Whether the member took what the message carried. */
 	success: boolean;
 	/** On success, how far the member's log matches the leader's. Otherwise where the leader should try next. */
 	matchIndex: number;
+	/** The `sentAt` of the message this answers. */
 	sentAt: number;
+	/** The `wallSentAt` of the message this answers. */
 	wallSentAt: number;
 	/** The member's wall clock when it answered. */
 	wallAt: number;
@@ -282,22 +308,35 @@ export interface AppendReplyMessage {
 
 /** Carries a whole snapshot to a member that is too far behind. */
 export interface SnapshotMessage {
+	/** The kind of message. */
 	type: "snapshot";
+	/** The leader's term. */
 	term: number;
+	/** Counts the leader's messages to this member, so answers can be matched. */
 	seq: number;
+	/** The snapshot. */
 	snapshot: Snapshot;
+	/** The generation of the leader's membership. */
 	generation: number;
+	/** The leader's steady clock when it sent the message. The answer repeats it. */
 	sentAt: number;
+	/** The leader's wall clock when it sent the message. */
 	wallSentAt: number;
 }
 
 /** Carries one piece of a snapshot that is too large to send at once. Piece 0 only announces the transfer. */
 export interface SnapshotChunkMessage {
+	/** The kind of message. */
 	type: "snapshotChunk";
+	/** The leader's term. */
 	term: number;
+	/** Counts the leader's messages to this member, so answers can be matched. */
 	seq: number;
+	/** The generation of the leader's membership. */
 	generation: number;
+	/** The leader's steady clock when it sent the message. The answer repeats it. */
 	sentAt: number;
+	/** The leader's wall clock when it sent the message. */
 	wallSentAt: number;
 	/** The transfer this piece belongs to. A leader never uses a number twice in one term. */
 	stream: number;
@@ -309,6 +348,7 @@ export interface SnapshotChunkMessage {
 	indexTerm: number;
 	/** The membership at that entry. Only on piece 0. */
 	config?: ClusterConfig;
+	/** The bytes of this piece. */
 	data: Uint8Array;
 	/** Whether the snapshot is complete with this piece. */
 	last: boolean;
@@ -316,7 +356,9 @@ export interface SnapshotChunkMessage {
 
 /** Tells a member to start an election at once, when the leader hands over. */
 export interface TimeoutNowMessage {
+	/** The kind of message. */
 	type: "timeoutNow";
+	/** The leader's term. */
 	term: number;
 }
 
@@ -366,12 +408,17 @@ export interface MemberStatus extends Member {
 
 /** What a node reports about itself and the cluster. */
 export interface ClusterStatus {
+	/** The id of this node. */
 	id: string;
+	/** Whether the node leads, follows or stands for election. */
 	role: Role;
+	/** The term the node is in. */
 	term: number;
 	/** The leader this node follows, or `null` when it knows none. */
 	leaderId: string | null;
+	/** The last entry in the node's log. */
 	lastIndex: number;
+	/** How far the log is final. */
 	commitIndex: number;
 	/** The first entry the node still holds is the one after this. */
 	snapshotIndex: number;
@@ -381,15 +428,19 @@ export interface ClusterStatus {
 	degraded: boolean;
 	/** How far this node's wall clock is from the leader's, in milliseconds, when it is known. */
 	clockOffset?: number;
+	/** The membership the node goes by. */
 	config: ClusterConfig;
 	/** The entry that set this membership, or 0. */
 	configIndex: number;
+	/** Every member of the cluster. */
 	members: MemberStatus[];
 }
 
 /** What a confirmed write tells its writer. */
 export interface Confirmation {
+	/** The index of the entry. */
 	index: number;
+	/** The term of the entry. */
 	term: number;
 	/** How many nodes held the entry when it was confirmed. 0 when this node no longer led and cannot know. */
 	copies: number;

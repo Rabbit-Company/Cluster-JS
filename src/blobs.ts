@@ -38,7 +38,9 @@ export interface BlobEntry {
 
 /** A file a node still has to look at, or a full comparison when `key` is `null`. */
 export interface BlobTask {
+	/** The id of the task. */
 	id: number;
+	/** The key of the file, or `null` for a full comparison. */
 	key: string | null;
 	/** How often the task was put off. */
 	tries: number;
@@ -90,16 +92,23 @@ export interface BlobIndex {
 
 /** The part of a `ClusterNode` the files need. */
 export interface BlobNode {
+	/** The id of this member. */
 	readonly id: string;
+	/** How many nodes must hold a write right now, counting the leader. */
 	readonly copiesNeeded: number;
+	/** Reports the role, the leader and the membership. */
 	status(): ClusterStatus;
+	/** Waits until an entry is final. */
 	confirm(index: number, term: number, options?: { timeout?: number }): Promise<Confirmation>;
+	/** Listens to the node's events. The function it returns stops listening. */
 	subscribe(listener: (event: ClusterEvent) => void): () => void;
 }
 
 /** The part of a `Mesh` the files need. */
 export interface BlobTransport {
+	/** Sets the handler for requests with this name. */
 	handle(name: string, handler: (from: string, body: Uint8Array) => Uint8Array | void | Promise<Uint8Array | void>): void;
+	/** Sends a request to a member and returns its answer. */
 	request(to: string, name: string, body?: Uint8Array, options?: { timeout?: number }): Promise<Uint8Array>;
 }
 

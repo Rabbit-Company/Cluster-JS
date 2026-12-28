@@ -46,14 +46,19 @@ import type { BlobEntry, BlobIndex, BlobTask, BlobView } from "./blobs.ts";
 
 /** A prepared statement of `bun:sqlite` or `node:sqlite`. */
 export interface SqliteStatement {
+	/** Runs the statement and returns every row. */
 	all(...params: any[]): unknown[];
+	/** Runs the statement. */
 	run(...params: any[]): unknown;
+	/** Runs the statement and returns the rows one at a time, where the driver offers that. */
 	iterate?(...params: any[]): Iterable<unknown>;
 }
 
 /** A database of `bun:sqlite` or `node:sqlite`. */
 export interface SqliteDatabase {
+	/** Runs SQL that returns no rows. */
 	exec(sql: string): unknown;
+	/** Prepares a statement. */
 	prepare(sql: string): SqliteStatement;
 }
 

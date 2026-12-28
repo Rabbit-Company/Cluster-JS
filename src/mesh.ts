@@ -64,8 +64,11 @@ export type MeshEvent =
 
 /** What a mesh reports about one other member. */
 export interface MeshPeerStatus {
+	/** The id of the member. */
 	id: string;
+	/** The address the mesh dials the member at, when it has one. */
 	address?: string;
+	/** Whether a connection to the member is open. */
 	connected: boolean;
 	/** Whether this side opened the connection. */
 	outbound?: boolean;
@@ -75,11 +78,15 @@ export interface MeshPeerStatus {
 
 /** What a mesh reports about itself. */
 export interface MeshStatus {
+	/** The id of this member. */
 	id: string;
+	/** The fingerprint of this member's certificate. */
 	fingerprint: string;
 	/** The port the mesh listens on, when it listens. */
 	port?: number;
+	/** The members the mesh connects to. */
 	roster: Roster;
+	/** The other members and the state of their connections. */
 	peers: MeshPeerStatus[];
 }
 

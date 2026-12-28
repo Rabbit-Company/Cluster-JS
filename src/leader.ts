@@ -25,14 +25,19 @@ import type { ClusterEvent, ClusterStatus } from "./types.ts";
 
 /** The part of a `ClusterNode` these helpers need. */
 export interface LeaderNode {
+	/** The id of this member. */
 	readonly id: string;
+	/** Reports the role, the leader and the membership. */
 	status(): ClusterStatus;
+	/** Listens to the node's events. The function it returns stops listening. */
 	subscribe(listener: (event: ClusterEvent) => void): () => void;
 }
 
 /** The part of a `Mesh` these helpers need. */
 export interface LeaderTransport {
+	/** Sets the handler for requests with this name. */
 	handle(name: string, handler: (from: string, body: Uint8Array) => Uint8Array | void | Promise<Uint8Array | void>): void;
+	/** Sends a request to a member and returns its answer. */
 	request(to: string, name: string, body?: Uint8Array, options?: { timeout?: number }): Promise<Uint8Array>;
 }
 
@@ -191,7 +196,7 @@ export class LeaderCalls {
 	 * @param timeout - Milliseconds to wait at most. Default: `catchUpTimeout`.
 	 * @returns Whether the member got there in time.
 	 */
-	async reached(index: number, timeout = this.#catchUpTimeout): Promise<boolean> {
+	async reached(index: number, timeout: number = this.#catchUpTimeout): Promise<boolean> {
 		if (this.#node.status().commitIndex >= index) return true;
 		return await new Promise<boolean>((done) => {
 			const finish = (result: boolean): void => {

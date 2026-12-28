@@ -19,6 +19,7 @@ export interface WitnessOptions {
 
 /** What a witness reports about itself. */
 export interface WitnessStatus extends WitnessState {
+	/** The id of the witness. */
 	id: string;
 	/** The leader the witness last heard from in its term, or `null`. */
 	leaderId: string | null;
