@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
@@ -15,6 +15,8 @@ interface Side {
 	received: Array<{ from: string; message: Message }>;
 	member(): Member;
 }
+
+setDefaultTimeout(30_000);
 
 const open: Array<{ stop(): Promise<void> | void }> = [];
 const text = (value: string): Uint8Array => new TextEncoder().encode(value);

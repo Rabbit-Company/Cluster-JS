@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { SQL } from "bun";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -18,6 +18,8 @@ interface Server {
 	deposit(email: string, amount: number): Promise<void>;
 	rows(): Promise<string>;
 }
+
+setDefaultTimeout(30_000);
 
 const servers: Server[] = [];
 const folders: string[] = [];

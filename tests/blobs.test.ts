@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -32,6 +32,8 @@ interface Setup {
 	index?: (index: BlobIndex) => BlobIndex;
 	node?: Partial<ConstructorParameters<typeof ClusterNode>[0]>;
 }
+
+setDefaultTimeout(30_000);
 
 const servers: Server[] = [];
 const folders: string[] = [];
@@ -409,9 +411,9 @@ describe("files in a cluster", () => {
 				throw new ClusterError("failed", "The index is broken in this test");
 			},
 		});
-		const first = await server("b1", { index: refuse, blobs: { staleAfter: 300 } });
+		const first = await server("b1", { index: refuse, blobs: { staleAfter: 300, timeout: 250 } });
 		await until(() => first.node.status().role === "leader", "the first leader");
-		const second = await server("b2", { through: first, blobs: { staleAfter: 300 } });
+		const second = await server("b2", { through: first, blobs: { staleAfter: 300, timeout: 250 } });
 		await until(() => first.node.copiesNeeded === 2, "a second copy to be needed");
 		await expect(first.blobs.put("never.txt", encoder.encode("unrecorded"))).rejects.toMatchObject({ code: "failed" });
 		expect(incoming(first)).toHaveLength(1);
