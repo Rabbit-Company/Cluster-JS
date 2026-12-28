@@ -10,6 +10,7 @@
 
 - A write is reported as `discarded` only once another entry is final in its place. Before, a node that had to drop entries reported them at once, although in a cluster of five or more voters another member could still hold them and make them final after a second change of leader. A write that comes back this way is now confirmed.
 - A cluster that starts on a store which already holds data now begins from a snapshot of that data. Before, a node that joined replayed the log from its first entry and never received what was there before the cluster started. Every node that joins now receives a snapshot first, which also replaces whatever it held before.
+- A file from before the cluster that is removed while `ClusterBlobs` still records the old files stays removed. Before, the file could be recorded after it was gone, which left a file in the index that no node held and a task that never finished.
 
 ## [0.1.0] - 2026-12-28
 

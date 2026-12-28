@@ -258,6 +258,8 @@ export class ClusterBlobs {
 	readonly #stamps = new Map<string, { task: number; stamp: number }>();
 	readonly #remembered = new Map<string, string>();
 	readonly #publishing = new Set<string>();
+	readonly #dropped = new Set<string>();
+	#registering: { keys: Set<string>; done: Promise<void> } | null = null;
 	#running = false;
 	#adopted = false;
 	#leftovers = false;
@@ -486,13 +488,23 @@ export class ClusterBlobs {
 		this.#requireRunning();
 		this.#requireLeader();
 		await this.#exclusive(key, async () => {
-			const at = await this.#index.remove([key]);
-			if (at) {
-				await this.#stamp(key, at.index);
-				await this.#node.confirm(at.index, at.term);
-				await this.#settle(key);
+			if (this.#leftovers && !this.#adopted) {
+				this.#dropped.add(key);
+				const busy = this.#registering;
+				if (busy?.keys.has(key)) await busy.done;
 			}
-			if (this.#leftovers) await rm(this.#aside(key), { force: true });
+			try {
+				const at = await this.#index.remove([key]);
+				if (at) {
+					await this.#stamp(key, at.index);
+					await this.#node.confirm(at.index, at.term);
+					await this.#settle(key);
+				}
+				if (this.#leftovers) await rm(this.#aside(key), { force: true });
+			} catch (error) {
+				this.#dropped.delete(key);
+				throw error;
+			}
 		});
 	}
 
@@ -1135,6 +1147,7 @@ export class ClusterBlobs {
 				await writeFile(this.#marker, "", { mode: 0o600 });
 				await this.#syncFolder(dirname(this.#marker));
 				this.#adopted = true;
+				this.#dropped.clear();
 				return;
 			} catch (error) {
 				if (!(error instanceof ClusterError)) this.#report(error);
@@ -1149,16 +1162,35 @@ export class ClusterBlobs {
 		let batch: BlobEntry[] = [];
 		let known: string[] = [];
 		let bytes = 0;
+		const held: string[] = [];
 		const flush = async (): Promise<void> => {
 			if (known.length > 0) {
 				await this.#index.enqueue(known);
 				known = [];
 				this.#poke();
 			}
-			if (batch.length === 0) return;
-			await this.#register(batch);
+			const entries: BlobEntry[] = [];
+			for (const entry of batch) {
+				if (this.#dropped.has(entry.key)) held.push(entry.key);
+				else entries.push(entry);
+			}
 			batch = [];
 			bytes = 0;
+			if (entries.length === 0) return;
+			const work = this.#register(entries);
+			const busy = {
+				keys: new Set(entries.map((entry) => entry.key)),
+				done: work.then(
+					() => undefined,
+					() => undefined,
+				),
+			};
+			this.#registering = busy;
+			try {
+				await work;
+			} finally {
+				if (this.#registering === busy) this.#registering = null;
+			}
 		};
 		await this.#walk(
 			this.#legacy,
@@ -1180,6 +1212,8 @@ export class ClusterBlobs {
 			false,
 		);
 		if (this.#running) await flush();
+		for (const key of held) await this.#exclusive(key, async () => undefined);
+		if (held.some((key) => !this.#dropped.has(key))) throw new ClusterError("not_ready", "A file that could not be removed is still to be recorded");
 	}
 
 	async #register(entries: BlobEntry[]): Promise<void> {

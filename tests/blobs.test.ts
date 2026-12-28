@@ -737,6 +737,97 @@ describe("files from before the cluster", () => {
 		expect(onDisk(first, "old/0.txt")).toBe("old 0");
 	});
 
+	test("an old file removed while it waits to be recorded stays gone", async () => {
+		const folder = emptyFolder();
+		const root = join(folder, "blobs");
+		for (let index = 0; index < 5; index += 1) plant(root, `old/${index}.txt`, `old ${index}`);
+		const seen: string[] = [];
+		let removed: string | null = null;
+		let made: Server | null = null;
+		const first = await server("b1", {
+			folder,
+			index: (index) => ({
+				...index,
+				get: async (key) => {
+					const target = made;
+					if (target && removed === null && target.node.status().role === "leader") {
+						if (seen.length > 0) {
+							removed = seen[0] as string;
+							await target.blobs.delete(removed);
+						} else {
+							seen.push(key);
+						}
+					}
+					return await index.get(key);
+				},
+			}),
+		});
+		made = first;
+		await until(async () => (await first.blobs.status()).adopted, "the old files to be recorded");
+		await until(async () => (await first.blobs.status()).queued === 0, "an empty list");
+		const gone = removed as string | null;
+		expect(gone).not.toBeNull();
+		expect(await first.blobs.exists(gone as string)).toBe(false);
+		expect(onDisk(first, gone as string)).toBeNull();
+		const kept = [0, 1, 2, 3, 4].map((index) => `old/${index}.txt`).filter((key) => key !== gone);
+		for (const key of kept) expect(onDisk(first, key)).toBe(`old ${key.slice(4, 5)}`);
+		expect(first.errors).toEqual([]);
+	});
+
+	test("an old file whose removal failed is still recorded", async () => {
+		const folder = emptyFolder();
+		const root = join(folder, "blobs");
+		for (let index = 0; index < 5; index += 1) plant(root, `old/${index}.txt`, `old ${index}`);
+		const seen: string[] = [];
+		let kept: string | null = null;
+		let failure: Promise<unknown> | null = null;
+		let failed = false;
+		let made: Server | null = null;
+		let release = (): void => undefined;
+		const recorded = new Promise<void>((done) => {
+			release = done;
+		});
+		const first = await server("b1", {
+			folder,
+			index: (index) => ({
+				...index,
+				get: async (key) => {
+					const target = made;
+					if (target && kept === null && target.node.status().role === "leader") {
+						if (seen.length > 0) {
+							kept = seen[0] as string;
+							failure = target.blobs.delete(kept).catch((error: unknown) => error);
+						} else {
+							seen.push(key);
+						}
+					}
+					return await index.get(key);
+				},
+				set: async (entries, replace) => {
+					const at = await index.set(entries, replace);
+					release();
+					return at;
+				},
+				remove: async (keys) => {
+					if (!failed) {
+						failed = true;
+						await recorded;
+						throw new Error("The disk gave up");
+					}
+					return await index.remove(keys);
+				},
+			}),
+		});
+		made = first;
+		await until(async () => (await first.blobs.status()).adopted, "the old files to be recorded");
+		await until(async () => (await first.blobs.status()).queued === 0, "an empty list");
+		const key = kept as string | null;
+		expect(key).not.toBeNull();
+		expect(await failure).toBeInstanceOf(Error);
+		expect(text(await first.blobs.get(key as string))).toBe(`old ${(key as string).slice(4, 5)}`);
+		expect(onDisk(first, key as string)).toBe(`old ${(key as string).slice(4, 5)}`);
+	});
+
 	test("a follower hands its old files to the leader", async () => {
 		const first = await server("b1");
 		await until(() => first.node.status().role === "leader", "the first leader");
