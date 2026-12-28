@@ -195,7 +195,7 @@ Every failure is a `ClusterError` with a `code`:
 | `not_leader`      | this node does not lead, and `leaderId` names the leader when known    |
 | `not_ready`       | an earlier membership change is in flight, or a member does not answer |
 | `transferring`    | the leader is handing over and takes no writes for a moment            |
-| `discarded`       | the entry was removed before it became final                           |
+| `discarded`       | another entry became final in its place                                |
 | `unknown_outcome` | the node could not learn whether the entry or request went through     |
 | `timeout`         | the entry was not confirmed in time and may still become final         |
 | `invalid`         | the request makes no sense                                             |
@@ -264,6 +264,8 @@ await node.start();
 ```
 
 Every table is copied unless you name it in `exclude`, or you list the ones to copy in `tables`. Excluded tables stay local to each node, which suits caches, traces and anything else a node may write on its own.
+
+A database that already holds rows can become a cluster. What the first node holds when it starts with `bootstrap: true` is where the cluster begins, and every node that joins later receives it as a snapshot. Whatever a joining node held in its copied tables before is replaced.
 
 ### Writing
 

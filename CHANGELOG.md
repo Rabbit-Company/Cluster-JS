@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.1] - 2026-12-28
+
+### Changed
+
+- `ClusterBlobs` answers reads, offers and old files only for data nodes of the cluster, so a witness can never ask for file content.
+
+### Fixed
+
+- A write is reported as `discarded` only once another entry is final in its place. Before, a node that had to drop entries reported them at once, although in a cluster of five or more voters another member could still hold them and make them final after a second change of leader. A write that comes back this way is now confirmed.
+- A cluster that starts on a store which already holds data now begins from a snapshot of that data. Before, a node that joined replayed the log from its first entry and never received what was there before the cluster started. Every node that joins now receives a snapshot first, which also replaces whatever it held before.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

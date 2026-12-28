@@ -137,6 +137,7 @@ interface Waiter {
 	index: number;
 	term: number;
 	durable: boolean;
+	held: boolean;
 	deadline: number;
 	resolve: (confirmation: Confirmation) => void;
 	reject: (error: ClusterError) => void;
@@ -252,8 +253,9 @@ export class ClusterNode {
 	}
 
 	/**
-	 * Opens the store and gets the node ready. With `bootstrap` and an empty store it starts a new cluster
-	 * with this node as the only member.
+	 * Opens the store and gets the node ready. With `bootstrap` and an empty log it starts a new cluster
+	 * with this node as the only member. What the store already holds at that moment is where the cluster starts,
+	 * so every member that joins later receives it as a snapshot.
 	 */
 	start(): Promise<void> {
 		return this.#run(async () => {
@@ -276,6 +278,17 @@ export class ClusterNode {
 				if (this.#options.fingerprint !== undefined) member.fingerprint = this.#options.fingerprint;
 				const entries = await this.#store.appendLocal(this.#term, [{ kind: "config", config: { generation: 0, members: [member] } }]);
 				this.#noteEntries(entries);
+			}
+
+			const founders = this.#config.members;
+			if (this.#snapshotIndex === 0 && this.#lastIndex === 1 && founders.length === 1 && founders[0]!.id === this.id) {
+				const config = cloneConfig(this.#config);
+				await this.#store.commit?.(1);
+				await this.#store.compact(1, this.#lastTerm, config);
+				this.#snapshotIndex = 1;
+				this.#snapshotTerm = this.#lastTerm;
+				this.#configs = [{ index: 1, config }];
+				this.#commitIndex = 1;
 			}
 
 			this.#lastLeaderContact = now;
@@ -348,7 +361,7 @@ export class ClusterNode {
 	 * @param term - The term the store gave the entry.
 	 * @param options - `timeout` in milliseconds overrides `confirmTimeout`.
 	 * @returns Where the entry is and how many nodes held it.
-	 * @throws {ClusterError} `discarded` when the entry was removed, `unknown_outcome` or `timeout` when the node could not find out.
+	 * @throws {ClusterError} `discarded` when another entry became final in its place, `unknown_outcome` or `timeout` when the node could not find out.
 	 */
 	async confirm(index: number, term: number, options: { timeout?: number } = {}): Promise<Confirmation> {
 		const waiting = await this.#run(async () => {
@@ -362,10 +375,10 @@ export class ClusterNode {
 				});
 			}
 			const found = index > this.#lastIndex ? undefined : await this.#termAt(index);
-			if (found !== term) {
-				throw new ClusterError("discarded", `Entry ${index} of term ${term} is not in the log of this node`, { leaderId: this.#leaderId });
+			if (found !== term && index <= this.#commitIndex) {
+				throw new ClusterError("discarded", `Another entry became final in place of entry ${index}`, { leaderId: this.#leaderId });
 			}
-			const promise = this.#wait(index, term, true, now + (options.timeout ?? this.#confirmTimeout));
+			const promise = this.#wait(index, term, true, now + (options.timeout ?? this.#confirmTimeout), found === term);
 			if (this.#role === "leader") await this.#afterAppend(now);
 			else this.#settleWaiters();
 			return { promise };
@@ -783,9 +796,9 @@ export class ClusterNode {
 		await this.#broadcast(now, false);
 	}
 
-	#wait(index: number, term: number, durable: boolean, deadline: number): Promise<Confirmation> {
+	#wait(index: number, term: number, durable: boolean, deadline: number, held = true): Promise<Confirmation> {
 		const promise = new Promise<Confirmation>((resolve, reject) => {
-			const waiter: Waiter = { index, term, durable, deadline, resolve, reject };
+			const waiter: Waiter = { index, term, durable, held, deadline, resolve, reject };
 			let position = this.#waiters.length;
 			while (position > 0 && this.#waiters[position - 1]!.index > index) position -= 1;
 			this.#waiters.splice(position, 0, waiter);
@@ -817,14 +830,31 @@ export class ClusterNode {
 	#settleWaiters(): void {
 		const leading = this.#role === "leader";
 		const safe = leading && !this.#degraded ? Math.min(this.#commitIndex, this.#replicatedIndex()) : this.#commitIndex;
-		let settled = 0;
+		if (this.#waiters.length === 0 || this.#waiters[0]!.index > this.#commitIndex) return;
+		const kept: Waiter[] = [];
 		for (const waiter of this.#waiters) {
-			if (waiter.index > this.#commitIndex) break;
-			if (waiter.durable && waiter.index > safe) break;
-			settled += 1;
-			waiter.resolve({ index: waiter.index, term: waiter.term, copies: leading ? this.#copiesOf(waiter.index) : 0 });
+			if (waiter.index > this.#commitIndex) {
+				kept.push(waiter);
+			} else if (!waiter.held) {
+				waiter.reject(new ClusterError("discarded", `Another entry became final in place of entry ${waiter.index}`, { leaderId: this.#leaderId }));
+			} else if (waiter.durable && waiter.index > safe) {
+				kept.push(waiter);
+			} else {
+				waiter.resolve({ index: waiter.index, term: waiter.term, copies: leading ? this.#copiesOf(waiter.index) : 0 });
+			}
 		}
-		if (settled > 0) this.#waiters.splice(0, settled);
+		this.#waiters = kept;
+	}
+
+	#restoreWaiters(entries: Entry[]): void {
+		if (entries.length === 0) return;
+		const first = entries[0]!.index;
+		for (const waiter of this.#waiters) {
+			if (waiter.held || waiter.index < first) continue;
+			const entry = entries[waiter.index - first];
+			if (!entry) break;
+			if (entry.term === waiter.term) waiter.held = true;
+		}
 	}
 
 	#failWaiters(error: (waiter: Waiter) => ClusterError, from = 0): void {
@@ -1467,6 +1497,7 @@ export class ClusterNode {
 		if (added.length > 0) {
 			await this.#store.append(added);
 			this.#noteEntries(added);
+			this.#restoreWaiters(added);
 		}
 
 		const matchIndex = message.prevIndex + message.entries.length;
@@ -1497,10 +1528,16 @@ export class ClusterNode {
 		const before = this.#configs.length;
 		while (this.#configs.length > 1 && this.#configIndex >= from) this.#configs.pop();
 		if (this.#configs.length !== before) this.#emit({ type: "config", config: cloneConfig(this.#config), index: this.#configIndex });
-		this.#failWaiters(
-			(waiter) => new ClusterError("discarded", `Entry ${waiter.index} was removed before it became final`, { leaderId: this.#leaderId }),
-			from,
-		);
+		if (forced) {
+			this.#failWaiters(
+				(waiter) => new ClusterError("discarded", `Entry ${waiter.index} was removed before it became final`, { leaderId: this.#leaderId }),
+				from,
+			);
+			return;
+		}
+		for (const waiter of this.#waiters) {
+			if (waiter.index >= from) waiter.held = false;
+		}
 	}
 
 	async #onSnapshot(from: string, message: SnapshotMessage, now: number): Promise<void> {

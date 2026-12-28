@@ -229,6 +229,45 @@ describe("a follower", () => {
 	});
 });
 
+describe("a write whose entry a newer leader replaced", () => {
+	const settled = async (promise: Promise<unknown>): Promise<string> => {
+		let state = "waiting";
+		promise.then(
+			() => (state = "confirmed"),
+			(error: unknown) => (state = (error as ClusterError).code),
+		);
+		await Promise.resolve();
+		await Promise.resolve();
+		return state;
+	};
+
+	test("is confirmed when a later leader brings the entry back and makes it final", async () => {
+		const h = await harness(three);
+		const waiting = h.node.confirm(3, 1);
+		await h.node.receive("y", append(2, 2, 1, [{ index: 3, term: 2, kind: "noop" }], { commit: 2 }));
+		expect(h.store.get(3)).toMatchObject({ term: 2 });
+		expect(await settled(waiting)).toBe("waiting");
+
+		await h.node.receive("z", append(3, 2, 1, [{ index: 3, term: 1, kind: "noop" }], { commit: 3 }));
+		expect(await waiting).toEqual({ index: 3, term: 1, copies: 0 });
+	});
+
+	test("is discarded only once the other entry is final", async () => {
+		const h = await harness(three);
+		const waiting = h.node.confirm(3, 1);
+		await h.node.receive("y", append(2, 2, 1, [{ index: 3, term: 2, kind: "noop" }], { commit: 2 }));
+		expect(await settled(waiting)).toBe("waiting");
+		const late = h.node.confirm(3, 1);
+		expect(await settled(late)).toBe("waiting");
+
+		await h.node.receive("y", append(2, 3, 2, [], { commit: 3, seq: 2 }));
+		expect(await settled(waiting)).toBe("discarded");
+		expect(await settled(late)).toBe("discarded");
+		const after = await h.node.confirm(3, 1).catch((caught: unknown) => caught);
+		expect((after as ClusterError).code).toBe("discarded");
+	});
+});
+
 describe("a leader", () => {
 	test("stops when another member leads the same term", async () => {
 		const h = await harness(undefined, { bootstrap: true, id: "x" });
@@ -288,6 +327,24 @@ describe("a leader", () => {
 		expect((older as ClusterError).code).toBe("unknown_outcome");
 	});
 
+	test("a new cluster starts from a snapshot of what its first node holds", async () => {
+		const fresh = await harness(undefined, { bootstrap: true });
+		expect(fresh.node.status()).toMatchObject({ snapshotIndex: 1, lastIndex: 1, commitIndex: 1 });
+		expect(fresh.store.snapshotIndex).toBe(1);
+		expect(fresh.node.status().config.members.map((member) => member.id)).toEqual(["x"]);
+
+		const interrupted = await harness(async (store) => {
+			await store.appendLocal(0, [{ kind: "config", config: membership(0, "x") }]);
+		});
+		expect(interrupted.node.status()).toMatchObject({ snapshotIndex: 1, lastIndex: 1 });
+		expect(interrupted.store.snapshotIndex).toBe(1);
+
+		const member = await harness(async (store) => {
+			await store.appendLocal(1, [{ kind: "config", config: membership(0, "y") }]);
+		});
+		expect(member.node.status().snapshotIndex).toBe(0);
+	});
+
 	test("drops old entries on its own and keeps the newest", async () => {
 		const alone = await harness(undefined, { bootstrap: true, keepEntries: 8 });
 		await alone.advance(3000);
@@ -298,7 +355,7 @@ describe("a leader", () => {
 		const status = alone.node.status();
 		expect(status.commitIndex).toBe(status.lastIndex);
 		expect(status.commitIndex - status.snapshotIndex).toBeGreaterThanOrEqual(8);
-		expect(status.commitIndex - status.snapshotIndex).toBeLessThanOrEqual(10);
+		expect(status.commitIndex - status.snapshotIndex).toBeLessThanOrEqual(11);
 		expect(alone.store.snapshotIndex).toBe(status.snapshotIndex);
 
 		const kept = await harness(undefined, { bootstrap: true, keepEntries: Infinity });
@@ -307,7 +364,7 @@ describe("a leader", () => {
 			kept.store.write(Uint8Array.of(index));
 			await kept.advance(25);
 		}
-		expect(kept.node.status().snapshotIndex).toBe(0);
+		expect(kept.node.status().snapshotIndex).toBe(1);
 		expect(() => new ClusterNode({ id: "x", store: new MemoryLogStore(), transport: { send: () => undefined }, keepEntries: 0 })).toThrow(ClusterError);
 	});
 

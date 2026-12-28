@@ -815,80 +815,106 @@ interface Running {
 }
 
 describe("a cluster on SQLite", () => {
-	test("writes reach every node, survive a failover and an old leader falls back in line", async () => {
-		const nodes = new Map<string, Running>();
-		const start = async (id: string, bootstrap: boolean): Promise<Running> => {
-			const made = await replica();
-			const node = new ClusterNode({
-				id,
-				store: made.store,
-				transport: {
-					send: (to, message: Message) => {
-						const target = nodes.get(to);
-						const self = nodes.get(id);
-						if (target?.up && self?.up) setTimeout(() => void target.node.receive(id, structuredClone(message)).catch(() => undefined), 1);
-					},
+	const nodes = new Map<string, Running>();
+	const start = async (id: string, bootstrap: boolean, schema = SCHEMA): Promise<Running> => {
+		const made = await replica({}, schema);
+		const node = new ClusterNode({
+			id,
+			store: made.store,
+			transport: {
+				send: (to, message: Message) => {
+					const target = nodes.get(to);
+					const self = nodes.get(id);
+					if (target?.up && self?.up) setTimeout(() => void target.node.receive(id, structuredClone(message)).catch(() => undefined), 1);
 				},
-				heartbeatInterval: 20,
-				electionTimeout: 200,
-				soloTimeout: 200,
-				bootstrap,
-			});
-			await node.start();
-			const running: Running = { id, made, node, up: true, timer: setInterval(() => void node.tick().catch(() => undefined), 5) };
-			nodes.set(id, running);
-			return running;
-		};
-		const until = async (check: () => boolean, what: string): Promise<void> => {
-			const deadline = Date.now() + 10_000;
-			while (!check()) {
-				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-				await new Promise((resolve) => setTimeout(resolve, 5));
-			}
-		};
-		try {
-			const a = await start("a", true);
-			const b = await start("b", false);
-			const c = await start("c", false);
-			await until(() => a.node.status().role === "leader", "the first leader");
-			await a.node.addMember({ id: "b", kind: "node" });
-			await a.node.addMember({ id: "c", kind: "node" });
-			await until(() => a.node.status().config.members.filter((member) => member.voter).length === 3, "three voters");
-
-			await a.made.store.write(a.node, () => {
-				a.made.app.exec("INSERT INTO accounts (email, balance) VALUES ('a@example.com', 10), ('b@example.com', 20)");
-				a.made.app.exec("INSERT INTO folders (account_id, name) VALUES (1, 'Inbox'), (2, 'Inbox')");
-			});
-			await Promise.all(
-				Array.from({ length: 20 }, (_, index) =>
-					a.made.store.write(a.node, () => {
-						a.made.app.prepare("UPDATE folders SET uid_next = uid_next + 1 WHERE account_id = ?").run((index % 2) + 1);
-					}),
-				),
-			);
-			await until(() => [b, c].every((item) => item.made.store.lastIndex === a.made.store.lastIndex), "every copy");
-			expect(dump(b.made.app)).toEqual(dump(a.made.app));
-			expect(dump(c.made.app)).toEqual(dump(a.made.app));
-			expect(() => b.made.app.exec("DELETE FROM accounts")).toThrow(/does not lead/u);
-
-			a.up = false;
-			a.made.app.exec("INSERT INTO accounts (email) VALUES ('never-confirmed@example.com')");
-			const lost = await a.made.store.flush(0);
-			expect(lost).not.toBeNull();
-			await until(() => [b, c].some((item) => item.node.status().role === "leader"), "a new leader");
-			const next = [b, c].find((item) => item.node.status().role === "leader") as Running;
-			await next.made.store.write(next.node, () => {
-				next.made.app.exec("UPDATE accounts SET balance = balance + 1");
-				next.made.app.exec("INSERT INTO accounts (email) VALUES ('after@example.com')");
-			});
-
-			a.up = true;
-			await until(() => a.made.store.lastIndex === next.made.store.lastIndex && a.node.status().role === "follower", "the old leader to follow");
-			await until(() => JSON.stringify(dump(a.made.app)) === JSON.stringify(dump(next.made.app)), "the old leader to hold the same rows");
-			expect(JSON.stringify(dump(a.made.app))).not.toContain("never-confirmed");
-			expect(dump(b.made.app)).toEqual(dump(c.made.app));
-		} finally {
-			for (const running of nodes.values()) clearInterval(running.timer);
+			},
+			heartbeatInterval: 20,
+			electionTimeout: 200,
+			soloTimeout: 200,
+			bootstrap,
+		});
+		await node.start();
+		const running: Running = { id, made, node, up: true, timer: setInterval(() => void node.tick().catch(() => undefined), 5) };
+		nodes.set(id, running);
+		return running;
+	};
+	const until = async (check: () => boolean, what: string): Promise<void> => {
+		const deadline = Date.now() + 10_000;
+		while (!check()) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+			await new Promise((resolve) => setTimeout(resolve, 5));
 		}
+	};
+
+	afterEach(() => {
+		for (const running of nodes.values()) clearInterval(running.timer);
+		nodes.clear();
+	});
+
+	test("rows that were there before the cluster started reach a node that joins, and its own old rows go", async () => {
+		const a = await start(
+			"a",
+			true,
+			`${SCHEMA} INSERT INTO accounts (email, balance) VALUES ('first@example.com', 1), ('second@example.com', 2); INSERT INTO notes (body) VALUES ('kept');`,
+		);
+		const b = await start("b", false, `${SCHEMA} INSERT INTO accounts (email) VALUES ('stale@example.com'); INSERT INTO notes (body) VALUES ('stale');`);
+		expect(a.node.status().snapshotIndex).toBe(1);
+		await until(() => a.node.status().role === "leader", "the first leader");
+		await a.made.store.write(a.node, () => {
+			a.made.app.exec("UPDATE accounts SET balance = balance + 10 WHERE email = 'first@example.com'");
+		});
+		await a.node.addMember({ id: "b", kind: "node" });
+		await until(() => b.made.store.lastIndex === a.made.store.lastIndex, "the copy");
+		expect(dump(b.made.app)).toEqual(dump(a.made.app));
+		expect(JSON.stringify(dump(b.made.app))).toContain("first@example.com");
+		await a.made.store.write(a.node, () => {
+			a.made.app.exec("DELETE FROM accounts WHERE email = 'second@example.com'");
+		});
+		await until(() => b.made.store.lastIndex === a.made.store.lastIndex, "the next change");
+		expect(dump(b.made.app)).toEqual(dump(a.made.app));
+		expect(JSON.stringify(dump(b.made.app))).not.toContain("stale");
+	}, 30_000);
+
+	test("writes reach every node, survive a failover and an old leader falls back in line", async () => {
+		const a = await start("a", true);
+		const b = await start("b", false);
+		const c = await start("c", false);
+		await until(() => a.node.status().role === "leader", "the first leader");
+		await a.node.addMember({ id: "b", kind: "node" });
+		await a.node.addMember({ id: "c", kind: "node" });
+		await until(() => a.node.status().config.members.filter((member) => member.voter).length === 3, "three voters");
+
+		await a.made.store.write(a.node, () => {
+			a.made.app.exec("INSERT INTO accounts (email, balance) VALUES ('a@example.com', 10), ('b@example.com', 20)");
+			a.made.app.exec("INSERT INTO folders (account_id, name) VALUES (1, 'Inbox'), (2, 'Inbox')");
+		});
+		await Promise.all(
+			Array.from({ length: 20 }, (_, index) =>
+				a.made.store.write(a.node, () => {
+					a.made.app.prepare("UPDATE folders SET uid_next = uid_next + 1 WHERE account_id = ?").run((index % 2) + 1);
+				}),
+			),
+		);
+		await until(() => [b, c].every((item) => item.made.store.lastIndex === a.made.store.lastIndex), "every copy");
+		expect(dump(b.made.app)).toEqual(dump(a.made.app));
+		expect(dump(c.made.app)).toEqual(dump(a.made.app));
+		expect(() => b.made.app.exec("DELETE FROM accounts")).toThrow(/does not lead/u);
+
+		a.up = false;
+		a.made.app.exec("INSERT INTO accounts (email) VALUES ('never-confirmed@example.com')");
+		const lost = await a.made.store.flush(0);
+		expect(lost).not.toBeNull();
+		await until(() => [b, c].some((item) => item.node.status().role === "leader"), "a new leader");
+		const next = [b, c].find((item) => item.node.status().role === "leader") as Running;
+		await next.made.store.write(next.node, () => {
+			next.made.app.exec("UPDATE accounts SET balance = balance + 1");
+			next.made.app.exec("INSERT INTO accounts (email) VALUES ('after@example.com')");
+		});
+
+		a.up = true;
+		await until(() => a.made.store.lastIndex === next.made.store.lastIndex && a.node.status().role === "follower", "the old leader to follow");
+		await until(() => JSON.stringify(dump(a.made.app)) === JSON.stringify(dump(next.made.app)), "the old leader to hold the same rows");
+		expect(JSON.stringify(dump(a.made.app))).not.toContain("never-confirmed");
+		expect(dump(b.made.app)).toEqual(dump(c.made.app));
 	}, 30_000);
 });

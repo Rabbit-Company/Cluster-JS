@@ -297,9 +297,18 @@ export class ClusterBlobs {
 		this.#staleAfter = number(options.staleAfter, 60 * 60 * 1000, "staleAfter", 0);
 		this.#sync = options.sync !== false;
 		this.#onError = options.onError;
-		this.#mesh.handle(READ, (_from, body) => this.#onRead(body));
-		this.#mesh.handle(OFFER, (from, body) => this.#onOffer(from, body));
-		this.#mesh.handle(ADOPT, (from, body) => this.#onAdopt(from, body));
+		this.#mesh.handle(READ, (from, body) => {
+			this.#requireNode(from);
+			return this.#onRead(body);
+		});
+		this.#mesh.handle(OFFER, (from, body) => {
+			this.#requireNode(from);
+			return this.#onOffer(from, body);
+		});
+		this.#mesh.handle(ADOPT, (from, body) => {
+			this.#requireNode(from);
+			return this.#onAdopt(from, body);
+		});
 		this.#mesh.handle(POSITION, () => {
 			const status = this.#node.status();
 			if (status.role !== "leader") throw new ClusterError("not_leader", "This node does not lead", { leaderId: status.leaderId });
@@ -743,6 +752,11 @@ export class ClusterBlobs {
 			}
 		}
 		return false;
+	}
+
+	#requireNode(from: string): void {
+		const member = this.#node.status().config.members.find((item) => item.id === from);
+		if (member?.kind !== "node") throw new ClusterError("refused", "Only the data nodes of the cluster exchange files");
 	}
 
 	async #onRead(body: Uint8Array): Promise<Uint8Array> {

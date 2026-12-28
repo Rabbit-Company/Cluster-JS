@@ -5,7 +5,7 @@
  * - `not_ready`: the leader cannot do this yet, because an earlier membership change is still in flight
  *   or the member it needs does not answer.
  * - `transferring`: the leader is handing over and takes no new writes for a moment.
- * - `discarded`: the entry was removed from the log before it became final. It was never applied anywhere for good.
+ * - `discarded`: another entry became final in its place. It was never applied anywhere for good.
  * - `unknown_outcome`: the node stopped following the entry before it learned whether it became final.
  * - `timeout`: the entry was not confirmed in time. It may still become final later.
  * - `invalid`: the request makes no sense, such as removing a member that does not exist.

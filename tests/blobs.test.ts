@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ClusterBlobs, isBlobKey } from "../src/blobs.ts";
 import type { BlobIndex, ClusterBlobsOptions } from "../src/blobs.ts";
-import { ClusterError, ClusterNode } from "../src/cluster.ts";
+import { ClusterError, ClusterNode, MemoryWitnessStore, Witness } from "../src/cluster.ts";
 import type { ClusterConfig } from "../src/cluster.ts";
 import { loadIdentity } from "../src/files.ts";
 import { Mesh, joinCluster } from "../src/mesh.ts";
@@ -786,6 +786,30 @@ describe("requests between nodes", () => {
 			await expect(ask(body)).rejects.toBeInstanceOf(ClusterError);
 		}
 		await expect(second.mesh.request(first.id, "cluster:blob.read", encoder.encode("{"))).rejects.toBeInstanceOf(ClusterError);
+	});
+
+	test("a witness is not handed files", async () => {
+		const [first, second, third] = await trio();
+		const leader = leaderOf(first, second, third);
+		await leader.blobs.put("w.txt", encoder.encode("0123456789"));
+		const identity = await loadIdentity(join(emptyFolder(), "identity.json"), "w");
+		const mesh = new Mesh({ id: "w", identity, listen: { port: 0, hostname: "127.0.0.1" }, reconnectDelay: 20, maxReconnectDelay: 100 });
+		await mesh.start();
+		try {
+			mesh.setRoster(await joinCluster({ code: leader.mesh.createJoinCode(), id: "w", kind: "witness", identity, address: `127.0.0.1:${mesh.port}` }));
+			const witness = new Witness({ id: "w", store: new MemoryWitnessStore(), transport: mesh.transport });
+			await witness.start();
+			mesh.attach(witness);
+			await until(() => leader.node.status().config.members.some((member) => member.id === "w" && member.kind === "witness"), "the witness to join");
+			await until(() => mesh.status().peers.some((peer) => peer.id === leader.id && peer.connected), "the witness to reach the leader");
+			const hash = createHash("sha256").update("0123456789").digest("hex");
+			const read = mesh.request(leader.id, "cluster:blob.read", encoder.encode(JSON.stringify({ k: "w.txt", s: 10, h: hash, o: 0, n: 4 })));
+			await expect(read).rejects.toMatchObject({ code: "refused" });
+			const offer = mesh.request(leader.id, "cluster:blob.offer", encoder.encode(JSON.stringify({ k: "x.txt", s: 10, h: hash })));
+			await expect(offer).rejects.toMatchObject({ code: "refused" });
+		} finally {
+			await mesh.stop();
+		}
 	});
 
 	test("an offer with a wrong hash is not kept", async () => {

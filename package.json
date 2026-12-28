@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/cluster",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Lightweight clustering for JavaScript servers with leader election, a replicated log, witnesses and leases, tested under simulated crashes and network splits, with no dependencies",
 	"main": "./module/cluster.js",
 	"types": "./module/cluster.d.ts",
