@@ -1,0 +1,1164 @@
+/**
+ * A simulator that runs a whole cluster in one process on a simulated clock and network, for testing stores,
+ * transports and applications against crashes, lost messages, network splits and slow clocks.
+ *
+ * @example
+ * ```ts
+ * import { Simulation } from "@rabbit-company/cluster/testing";
+ *
+ * const sim = new Simulation({ seed: 7, nodes: ["a", "b"], witnesses: ["w"] });
+ * await sim.start();
+ * await sim.chaos({ duration: 60_000 });
+ * ```
+ *
+ * @module
+ */
+import { ClusterError } from "./errors.ts";
+import { MemoryLogStore, MemoryWitnessStore } from "./memory.ts";
+import { ClusterNode } from "./node.ts";
+import type { ClusterNodeOptions } from "./node.ts";
+import { comparePosition, desiredVoters, voterDifference, votersOf } from "./quorum.ts";
+import type {
+	Clock,
+	ClusterConfig,
+	ClusterEvent,
+	Confirmation,
+	Entry,
+	EntryBody,
+	HardState,
+	LogState,
+	LogStore,
+	MemberKind,
+	Message,
+	Snapshot,
+	SnapshotData,
+	WitnessState,
+	WitnessStore,
+} from "./types.ts";
+import { Witness } from "./witness.ts";
+
+/** How the simulated network treats messages. */
+export interface NetworkOptions {
+	/** The shortest time a message travels, in milliseconds. Default: 1. */
+	minDelay?: number;
+	/** The longest time a message travels, in milliseconds. Default: 10. */
+	maxDelay?: number;
+	/** The chance from 0 to 1 that a message is lost. Default: 0. */
+	drop?: number;
+	/** The chance from 0 to 1 that a message arrives twice. Default: 0. */
+	duplicate?: number;
+	/** Whether messages between two members arrive in the order they were sent. Default: `false`. */
+	ordered?: boolean;
+}
+
+/** Options for {@link Simulation}. */
+export interface SimulationOptions {
+	/** The seed of every random choice. The same seed replays the same run. Default: 1. */
+	seed?: number;
+	/** The ids of the data nodes. The first one starts the cluster. */
+	nodes: string[];
+	/** The ids of the witnesses. */
+	witnesses?: string[];
+	/** Settings every node gets, such as timeouts. */
+	node?: Omit<ClusterNodeOptions, "id" | "store" | "transport" | "clock" | "random" | "bootstrap" | "onEvent">;
+	/** How the network behaves at the start. */
+	network?: NetworkOptions;
+	/** Milliseconds between two ticks of a member. Default: 25. */
+	tickInterval?: number;
+}
+
+/** One write the simulation sent, and what became of it. */
+export interface SimulatedWrite {
+	/** The number of the write, which is also what its entry carries. */
+	id: number;
+	/** The node that took it. */
+	via: string;
+	/**
+	 * - `pending`: no answer yet.
+	 * - `confirmed`: the node said it is safe.
+	 * - `rejected`: the node refused it before it reached the log.
+	 * - `discarded`: the node said it was removed before it became final.
+	 * - `unknown`: the node could not tell, or stopped.
+	 */
+	status: "pending" | "confirmed" | "rejected" | "discarded" | "unknown";
+	/** Where the entry is, when the write reached the log. */
+	index?: number;
+	/** The term of the entry, when the write reached the log. */
+	term?: number;
+	/** How many nodes held the entry when it was confirmed, as the node reported it. */
+	copies?: number;
+	/** The error code, when the write failed. */
+	code?: string;
+}
+
+/** The kinds of trouble {@link Simulation.chaos} can cause. */
+export type ChaosFault = "crash" | "partition" | "pause" | "store" | "network" | "transfer" | "compact" | "skew";
+
+/** Options for {@link Simulation.chaos}. */
+export interface ChaosOptions {
+	/** How long to run with faults, in simulated milliseconds. */
+	duration: number;
+	/** The average time between two writes, in milliseconds. Default: 40. */
+	writeEvery?: number;
+	/** The average time between two faults, in milliseconds. Default: 700. */
+	faultEvery?: number;
+	/** Which faults to cause. Default: all of them. */
+	faults?: ChaosFault[];
+}
+
+/** Thrown by {@link Simulation.check} when a run broke a rule the cluster must always keep. */
+export class SimulationError extends Error {
+	/** Every rule that was broken, in the order it was noticed. */
+	readonly violations: string[];
+
+	/**
+	 * Creates the error.
+	 *
+	 * @param violations - Every rule that was broken.
+	 */
+	constructor(violations: string[]) {
+		super(`The simulation broke ${violations.length} rule${violations.length === 1 ? "" : "s"}:\n${violations.join("\n")}`);
+		this.name = "SimulationError";
+		this.violations = violations;
+	}
+}
+
+class InjectedFault extends Error {}
+
+class FaultyStore implements LogStore {
+	readonly inner = new MemoryLogStore();
+	#armed: { remaining: number; when: "before" | "after" } | null = null;
+
+	arm(remaining: number, when: "before" | "after"): void {
+		this.#armed = { remaining, when };
+	}
+
+	disarm(): void {
+		this.#armed = null;
+	}
+
+	async #guard<T>(run: () => Promise<T>): Promise<T> {
+		const armed = this.#armed;
+		if (!armed) return await run();
+		if (armed.remaining > 0) {
+			armed.remaining -= 1;
+			return await run();
+		}
+		this.#armed = null;
+		if (armed.when === "after") await run();
+		throw new InjectedFault("The store failed on purpose");
+	}
+
+	open(): Promise<LogState> {
+		return this.inner.open();
+	}
+
+	saveHardState(state: HardState): Promise<void> {
+		return this.#guard(() => this.inner.saveHardState(state));
+	}
+
+	tail(): Promise<{ lastIndex: number; lastTerm: number }> {
+		return this.inner.tail();
+	}
+
+	term(index: number): Promise<number | undefined> {
+		return this.inner.term(index);
+	}
+
+	entries(from: number, to: number, maxBytes: number): Promise<Entry[]> {
+		return this.inner.entries(from, to, maxBytes);
+	}
+
+	appendLocal(term: number, bodies: EntryBody[]): Promise<Entry[]> {
+		return this.#guard(() => this.inner.appendLocal(term, bodies));
+	}
+
+	append(entries: Entry[]): Promise<void> {
+		return this.#guard(() => this.inner.append(entries));
+	}
+
+	truncate(from: number): Promise<void> {
+		return this.#guard(() => this.inner.truncate(from));
+	}
+
+	commit(index: number): void {
+		this.inner.commit(index);
+	}
+
+	compact(index: number, term: number, config: ClusterConfig): Promise<void> {
+		return this.#guard(() => this.inner.compact(index, term, config));
+	}
+
+	snapshot(commitIndex: number): Promise<SnapshotData> {
+		return this.inner.snapshot(commitIndex);
+	}
+
+	install(snapshot: Snapshot): Promise<void> {
+		return this.#guard(() => this.inner.install(snapshot));
+	}
+}
+
+class WatchedWitnessStore implements WitnessStore {
+	readonly inner = new MemoryWitnessStore();
+	readonly #onSave: (before: WitnessState | null, after: WitnessState) => void;
+	#last: WitnessState | null = null;
+
+	constructor(onSave: (before: WitnessState | null, after: WitnessState) => void) {
+		this.#onSave = onSave;
+	}
+
+	load(): Promise<WitnessState | null> {
+		return this.inner.load();
+	}
+
+	async save(state: WitnessState): Promise<void> {
+		this.#onSave(this.#last, state);
+		this.#last = { ...state };
+		await this.inner.save(state);
+	}
+}
+
+interface SimulatedMember {
+	id: string;
+	kind: MemberKind;
+	log: FaultyStore | null;
+	record: WatchedWitnessStore | null;
+	node: ClusterNode | null;
+	witness: Witness | null;
+	alive: boolean;
+	incarnation: number;
+	pausedUntil: number;
+	clockRate: number;
+	clockBase: number;
+	clockSince: number;
+	wallOffset: number;
+	commitSeen: number;
+	commitChecked: number;
+	leading: boolean;
+}
+
+interface QueuedEvent {
+	at: number;
+	order: number;
+	run: () => Promise<void> | void;
+}
+
+const WALL_EPOCH = 1_700_000_000_000;
+
+/**
+ * Runs a whole cluster inside one process on a simulated clock and a simulated network.
+ *
+ * Every random choice comes from one seed, so a run that fails can be replayed exactly. While it runs, the
+ * simulation watches the rules a cluster must never break: one leader per term, entries that became final never
+ * change, only one member holds a valid lease, and a witness never forgets how far the log went.
+ */
+export class Simulation {
+	readonly #options: SimulationOptions;
+	readonly #random: () => number;
+	readonly #tickInterval: number;
+	readonly #members = new Map<string, SimulatedMember>();
+	readonly #events: QueuedEvent[] = [];
+	readonly #blocked = new Set<string>();
+	readonly #lastDelivery = new Map<string, number>();
+	readonly #leaders = new Map<number, string>();
+	readonly #ledger = new Map<number, number>();
+	readonly #committedWrites = new Map<number, number>();
+	readonly #writes: SimulatedWrite[] = [];
+	readonly #violations: string[] = [];
+	readonly #seen = new Set<string>();
+	#network: Required<NetworkOptions>;
+	#now = 0;
+	#order = 0;
+	#forced = false;
+
+	/**
+	 * Creates a simulation. Call {@link start} to form the cluster.
+	 *
+	 * @param options - The members, the seed and the timing.
+	 */
+	constructor(options: SimulationOptions) {
+		if (options.nodes.length === 0) throw new ClusterError("invalid", "A simulation needs at least one node");
+		this.#options = options;
+		this.#random = mulberry(options.seed ?? 1);
+		this.#tickInterval = options.tickInterval ?? 25;
+		this.#network = { minDelay: 1, maxDelay: 10, drop: 0, duplicate: 0, ordered: false, ...options.network };
+		for (const id of options.nodes) this.#members.set(id, this.#newMember(id, "node"));
+		for (const id of options.witnesses ?? []) this.#members.set(id, this.#newMember(id, "witness"));
+	}
+
+	/** The simulated time in milliseconds. */
+	get now(): number {
+		return this.#now;
+	}
+
+	/** The ids of every member, nodes first. */
+	get ids(): string[] {
+		return [...this.#members.keys()];
+	}
+
+	/** The ids of the data nodes. */
+	get nodeIds(): string[] {
+		return [...this.#members.values()].filter((member) => member.kind === "node").map((member) => member.id);
+	}
+
+	/** Every write sent so far and what became of it. */
+	get writes(): readonly SimulatedWrite[] {
+		return this.#writes;
+	}
+
+	/** Every rule broken so far. */
+	get violations(): readonly string[] {
+		return this.#violations;
+	}
+
+	/**
+	 * Starts every member and forms the cluster: the first node starts it alone, then the others join one by one
+	 * until the votes are spread the way the leader wants them.
+	 */
+	async start(): Promise<void> {
+		const first = this.#options.nodes[0]!;
+		for (const member of this.#members.values()) await this.#boot(member, member.id === first);
+		await this.runUntil(() => this.leader() === first, 10_000, "the first node to lead");
+		for (const member of this.#members.values()) {
+			if (member.id === first) continue;
+			await this.drive(this.node(first).addMember({ id: member.id, kind: member.kind }));
+		}
+		await this.runUntil(() => this.#votesSettled(), 30_000, "the votes to settle");
+	}
+
+	/**
+	 * Lets simulated time pass.
+	 *
+	 * @param duration - How many milliseconds to run.
+	 */
+	async run(duration: number): Promise<void> {
+		const end = this.#now + duration;
+		while (this.#events.length > 0 && this.#events[0]!.at <= end) await this.#step();
+		this.#now = end;
+	}
+
+	/**
+	 * Runs until something is true.
+	 *
+	 * @param predicate - What to wait for. It is checked after every event.
+	 * @param timeout - How many simulated milliseconds to wait at most. Default: 30000.
+	 * @param what - A few words for the error message.
+	 * @throws {SimulationError} When the time runs out first.
+	 */
+	async runUntil(predicate: () => boolean, timeout = 30_000, what = "the condition"): Promise<void> {
+		const end = this.#now + timeout;
+		while (!predicate()) {
+			if (this.#events.length === 0 || this.#events[0]!.at > end) {
+				throw new SimulationError([...this.#violations, `Waited ${timeout} ms for ${what} at ${this.#now} ms`]);
+			}
+			await this.#step();
+		}
+	}
+
+	/**
+	 * Runs until a promise settles, such as a write or a membership change.
+	 *
+	 * @param promise - The promise to wait for.
+	 * @param timeout - How many simulated milliseconds to wait at most. Default: 30000.
+	 * @returns What the promise resolved to. A rejection is thrown.
+	 */
+	async drive<T>(promise: Promise<T>, timeout = 30_000): Promise<T> {
+		let outcome: { value: T } | { error: unknown } | undefined;
+		promise.then(
+			(value) => {
+				outcome = { value };
+			},
+			(error: unknown) => {
+				outcome = { error };
+			},
+		);
+		await settleMicrotasks();
+		await this.runUntil(() => outcome !== undefined, timeout, "a promise to settle");
+		if ("error" in outcome!) throw outcome.error;
+		return outcome!.value;
+	}
+
+	/**
+	 * Returns a running node.
+	 *
+	 * @param id - The id of the node.
+	 */
+	node(id: string): ClusterNode {
+		const member = this.#member(id);
+		if (!member.node || !member.alive) throw new ClusterError("invalid", `Node ${id} is not running`);
+		return member.node;
+	}
+
+	/**
+	 * Returns a running witness.
+	 *
+	 * @param id - The id of the witness.
+	 */
+	witness(id: string): Witness {
+		const member = this.#member(id);
+		if (!member.witness || !member.alive) throw new ClusterError("invalid", `Witness ${id} is not running`);
+		return member.witness;
+	}
+
+	/**
+	 * Returns the store of a node, which outlives crashes.
+	 *
+	 * @param id - The id of the node.
+	 */
+	store(id: string): MemoryLogStore {
+		const member = this.#member(id);
+		if (!member.log) throw new ClusterError("invalid", `Member ${id} is not a node`);
+		return member.log.inner;
+	}
+
+	/**
+	 * Looks for a write in the log of a node.
+	 *
+	 * @param id - The id of the node.
+	 * @param write - The write to look for.
+	 * @returns The index of its entry, or `undefined` when the node does not hold it.
+	 */
+	find(id: string, write: SimulatedWrite): number | undefined {
+		const store = this.store(id);
+		for (let index = store.lastIndex; index > store.snapshotIndex; index -= 1) {
+			const entry = store.get(index)!;
+			if (entry.kind === "data" && entry.data.byteLength === 4 && readId(entry.data) === write.id) return index;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Tells whether a member is running.
+	 *
+	 * @param id - The id of the member.
+	 */
+	isAlive(id: string): boolean {
+		return this.#member(id).alive;
+	}
+
+	/** Returns the running node that leads the newest term, or `null` when none leads. */
+	leader(): string | null {
+		let best: { id: string; term: number } | null = null;
+		for (const member of this.#members.values()) {
+			if (!member.alive || !member.node) continue;
+			const status = member.node.status();
+			if (status.role === "leader" && (!best || status.term > best.term)) best = { id: member.id, term: status.term };
+		}
+		return best ? best.id : null;
+	}
+
+	/**
+	 * Sends one write to a node and keeps track of what becomes of it.
+	 *
+	 * @param via - The node to send it to. Default: the leader, or any running node when none leads.
+	 * @param local - Write straight into the store and ask the node to confirm it, the way a database adapter does.
+	 * @returns The write. Its status changes while the simulation runs.
+	 */
+	async write(via?: string, local = false): Promise<SimulatedWrite> {
+		const target = via ?? this.leader() ?? this.#pick(this.#running("node"))?.id;
+		const write: SimulatedWrite = { id: this.#writes.length + 1, via: target ?? "", status: "pending" };
+		this.#writes.push(write);
+		const member = target ? this.#members.get(target) : undefined;
+		if (!member || !member.alive || !member.node || !member.log) {
+			write.status = "rejected";
+			write.code = "not_running";
+			return write;
+		}
+		const data = new Uint8Array(4);
+		new DataView(data.buffer).setUint32(0, write.id);
+		let pending: Promise<Confirmation>;
+		if (local) {
+			try {
+				const position = member.log.inner.write(data);
+				pending = member.node.confirm(position.index, position.term);
+			} catch (error) {
+				pending = Promise.reject(error);
+			}
+		} else {
+			pending = member.node.propose(data);
+		}
+		pending.then(
+			(confirmation) => {
+				write.status = "confirmed";
+				write.index = confirmation.index;
+				write.term = confirmation.term;
+				write.copies = confirmation.copies;
+				let held = 0;
+				for (const other of this.#members.values()) {
+					const store = other.log?.inner;
+					if (store && (store.snapshotIndex >= confirmation.index || store.get(confirmation.index)?.term === confirmation.term)) held += 1;
+				}
+				if (held < confirmation.copies) this.#violate(`Write ${write.id} was confirmed on ${confirmation.copies} nodes but only ${held} hold it`);
+			},
+			(error: unknown) => {
+				const code = error instanceof ClusterError ? error.code : "error";
+				write.code = code;
+				if (code === "not_leader" || code === "transferring") write.status = "rejected";
+				else if (code === "discarded") write.status = "discarded";
+				else write.status = "unknown";
+			},
+		);
+		await this.#flush(member);
+		return write;
+	}
+
+	/**
+	 * Stops a member at once. Its store keeps what was saved.
+	 *
+	 * @param id - The member to stop.
+	 */
+	crash(id: string): void {
+		const member = this.#member(id);
+		if (!member.alive) return;
+		member.alive = false;
+		member.leading = false;
+		member.node = null;
+		member.witness = null;
+		member.incarnation += 1;
+		member.log?.disarm();
+		for (const write of this.#writes) {
+			if (write.via === id && write.status === "pending") write.status = "unknown";
+		}
+	}
+
+	/**
+	 * Starts a stopped member again from its store.
+	 *
+	 * @param id - The member to start.
+	 */
+	async restart(id: string): Promise<void> {
+		const member = this.#member(id);
+		if (member.alive) return;
+		await this.#boot(member, false);
+	}
+
+	/**
+	 * Freezes a member for a while, the way a long pause of its process does. Its clock keeps running.
+	 *
+	 * @param id - The member to freeze.
+	 * @param duration - How many milliseconds it stays frozen.
+	 */
+	pause(id: string, duration: number): void {
+		const member = this.#member(id);
+		member.pausedUntil = Math.max(member.pausedUntil, this.#now + duration);
+	}
+
+	/**
+	 * Splits the network into groups. Members reach only the members of their own group.
+	 *
+	 * @param groups - The groups. A member that is in none of them is alone.
+	 */
+	partition(...groups: string[][]): void {
+		this.#blocked.clear();
+		const groupOf = new Map<string, number>();
+		groups.forEach((group, index) => group.forEach((id) => groupOf.set(id, index)));
+		for (const a of this.#members.keys()) {
+			for (const b of this.#members.keys()) {
+				if (a === b) continue;
+				const groupA = groupOf.get(a);
+				if (groupA === undefined || groupA !== groupOf.get(b)) this.#blocked.add(`${a}>${b}`);
+			}
+		}
+	}
+
+	/**
+	 * Cuts a member off from everyone else.
+	 *
+	 * @param id - The member to cut off.
+	 */
+	isolate(id: string): void {
+		for (const other of this.#members.keys()) {
+			if (other === id) continue;
+			this.#blocked.add(`${id}>${other}`);
+			this.#blocked.add(`${other}>${id}`);
+		}
+	}
+
+	/**
+	 * Stops messages in one direction only.
+	 *
+	 * @param from - The member whose messages are lost.
+	 * @param to - The member that no longer hears it.
+	 */
+	block(from: string, to: string): void {
+		this.#blocked.add(`${from}>${to}`);
+	}
+
+	/**
+	 * Stops messages between two members in both directions. Both still reach everyone else.
+	 *
+	 * @param a - One member.
+	 * @param b - The other member.
+	 */
+	cut(a: string, b: string): void {
+		this.#blocked.add(`${a}>${b}`);
+		this.#blocked.add(`${b}>${a}`);
+	}
+
+	/** Lets every member reach every other member again. */
+	heal(): void {
+		this.#blocked.clear();
+	}
+
+	/**
+	 * Changes how the network behaves from now on.
+	 *
+	 * @param network - The settings to change. The others stay.
+	 */
+	setNetwork(network: NetworkOptions): void {
+		this.#network = { ...this.#network, ...network };
+	}
+
+	/**
+	 * Makes the clocks of a member run fast or slow.
+	 *
+	 * @param id - The member to change.
+	 * @param rate - How fast its steady clock runs, where 1 is real time.
+	 * @param wallOffset - How far its wall clock is off, in milliseconds.
+	 */
+	skew(id: string, rate: number, wallOffset = 0): void {
+		const member = this.#member(id);
+		member.clockBase = this.#clockOf(member);
+		member.clockSince = this.#now;
+		member.clockRate = rate;
+		member.wallOffset = wallOffset;
+	}
+
+	/**
+	 * Makes the store of a node fail once, which stops the node the way a crash in the middle of a write does.
+	 *
+	 * @param id - The node whose store fails.
+	 * @param after - How many more writes to the store succeed first. Default: 0.
+	 * @param when - Whether the failing write is lost (`before`) or saved (`after`). Default: `before`.
+	 */
+	failStore(id: string, after = 0, when: "before" | "after" = "before"): void {
+		const member = this.#member(id);
+		if (!member.log) throw new ClusterError("invalid", `Member ${id} is not a node`);
+		member.log.arm(after, when);
+	}
+
+	/**
+	 * Forces a node to lead. From here on the simulation no longer expects final entries to survive,
+	 * because a forced leader may replace them.
+	 *
+	 * @param id - The node to force.
+	 */
+	async forceLeader(id: string): Promise<void> {
+		this.#forced = true;
+		this.#ledger.clear();
+		this.#leaders.clear();
+		await this.node(id).forceLeader();
+	}
+
+	/**
+	 * Ends every fault, starts every stopped member and runs until the cluster agrees again.
+	 *
+	 * @param timeout - How many simulated milliseconds the cluster gets. Default: 120000.
+	 */
+	async settle(timeout = 120_000): Promise<void> {
+		this.heal();
+		this.setNetwork({ minDelay: 1, maxDelay: 10, drop: 0, duplicate: 0 });
+		for (const member of this.#members.values()) {
+			member.pausedUntil = this.#now;
+			member.log?.disarm();
+			if (!member.alive) await this.#boot(member, false);
+		}
+		try {
+			await this.runUntil(() => this.#converged(), timeout, "the cluster to agree again");
+		} catch (error) {
+			if (!(error instanceof SimulationError)) throw error;
+			this.#violate(`The cluster did not agree again within ${timeout} ms: ${this.#describe()}`);
+		}
+	}
+
+	/**
+	 * Checks every rule over the whole run so far.
+	 *
+	 * @throws {SimulationError} When a rule was broken.
+	 */
+	async check(): Promise<void> {
+		const nodes = [...this.#members.values()].filter((member) => member.log);
+		for (const member of nodes) {
+			const store = member.log!.inner;
+			const state = await store.open();
+			let previous = state.snapshotConfig;
+			for (const item of state.configs) {
+				if (previous && item.config.generation === previous.generation && voterDifference(previous, item.config) > 1) {
+					this.#violate(`${member.id} holds a membership change at entry ${item.index} that moves more than one vote`);
+				}
+				previous = item.config;
+			}
+			if (this.#forced) continue;
+			for (let index = store.snapshotIndex; index <= store.commitIndex; index += 1) {
+				const known = this.#ledger.get(index);
+				if (known !== undefined && known !== store.checksum(index)) this.#violate(`${member.id} lost or changed final entry ${index}`);
+			}
+		}
+
+		for (let a = 0; a < nodes.length; a += 1) {
+			for (let b = a + 1; b < nodes.length; b += 1) {
+				const storeA = nodes[a]!.log!.inner;
+				const storeB = nodes[b]!.log!.inner;
+				const from = Math.max(storeA.snapshotIndex, storeB.snapshotIndex) + 1;
+				const to = Math.min(storeA.lastIndex, storeB.lastIndex);
+				for (let index = to; index >= from; index -= 1) {
+					if (storeA.get(index)!.term !== storeB.get(index)!.term) continue;
+					if (storeA.checksum(index) !== storeB.checksum(index)) {
+						this.#violate(`${nodes[a]!.id} and ${nodes[b]!.id} hold the same term at entry ${index} but different histories`);
+					}
+					break;
+				}
+			}
+		}
+
+		if (!this.#forced) {
+			for (const write of this.#writes) {
+				const index = this.#committedWrites.get(write.id);
+				if (write.status === "confirmed" && index !== write.index) {
+					this.#violate(`Write ${write.id} was confirmed at entry ${write.index} but is ${index === undefined ? "not final" : `final at entry ${index}`}`);
+				}
+				if ((write.status === "rejected" || write.status === "discarded") && index !== undefined) {
+					this.#violate(`Write ${write.id} was ${write.status} but became final at entry ${index}`);
+				}
+			}
+		}
+
+		if (this.#violations.length > 0) throw new SimulationError([...this.#violations]);
+	}
+
+	/**
+	 * Runs the cluster under random faults and writes, then ends the faults, waits for the cluster to agree again
+	 * and checks every rule.
+	 *
+	 * @param options - How long to run and which faults to cause.
+	 * @throws {SimulationError} When a rule was broken or the cluster did not recover.
+	 */
+	async chaos(options: ChaosOptions): Promise<void> {
+		const faults = options.faults ?? ["crash", "partition", "pause", "store", "network", "transfer", "compact", "skew"];
+		const writeEvery = options.writeEvery ?? 40;
+		const faultEvery = options.faultEvery ?? 700;
+		const end = this.#now + options.duration;
+		let nextWrite = this.#now + this.#random() * writeEvery * 2;
+		let nextFault = this.#now + this.#random() * faultEvery * 2;
+		while (this.#now < end) {
+			await this.run(Math.min(nextWrite, nextFault, end) - this.#now);
+			if (this.#now >= nextWrite) {
+				const leader = this.leader();
+				const via = leader && this.#random() < 0.8 ? leader : this.#pick(this.#running("node"))?.id;
+				await this.write(via, this.#random() < 0.3);
+				nextWrite = this.#now + this.#random() * writeEvery * 2;
+			}
+			if (this.#now >= nextFault) {
+				if (faults.length > 0) await this.#causeFault(faults[Math.floor(this.#random() * faults.length)]!);
+				nextFault = this.#now + this.#random() * faultEvery * 2;
+			}
+		}
+		await this.settle();
+		for (const write of this.#writes) {
+			if (write.status === "pending") this.#violate(`Write ${write.id} through ${write.via} never got an answer`);
+		}
+		await this.check();
+	}
+
+	async #causeFault(fault: ChaosFault): Promise<void> {
+		const random = this.#random;
+		for (const member of this.#members.values()) {
+			if (!member.alive && random() < 0.3) await this.#boot(member, false);
+		}
+		if (fault === "crash") {
+			const member = this.#pick(this.#running());
+			if (member) this.crash(member.id);
+		} else if (fault === "partition") {
+			const ids = this.ids;
+			const choice = random();
+			if (choice < 0.3) {
+				this.heal();
+			} else if (choice < 0.5) {
+				this.isolate(ids[Math.floor(random() * ids.length)]!);
+			} else if (choice < 0.7) {
+				const left = ids.filter(() => random() < 0.5);
+				this.partition(
+					left,
+					ids.filter((id) => !left.includes(id)),
+				);
+			} else {
+				const from = random() < 0.5 ? (this.leader() ?? ids[0]!) : ids[Math.floor(random() * ids.length)]!;
+				const both = random() < 0.5;
+				for (const to of ids) {
+					if (to === from || random() < 0.5) continue;
+					if (both) this.cut(from, to);
+					else this.block(from, to);
+				}
+			}
+		} else if (fault === "pause") {
+			const member = this.#pick(this.#running());
+			if (member) this.pause(member.id, 100 + random() * 3900);
+		} else if (fault === "store") {
+			const member = this.#pick(this.#running("node"));
+			if (member) this.failStore(member.id, Math.floor(random() * 6), random() < 0.5 ? "before" : "after");
+		} else if (fault === "network") {
+			this.setNetwork({
+				drop: [0, 0, 0.05, 0.2][Math.floor(random() * 4)]!,
+				duplicate: [0, 0, 0.1][Math.floor(random() * 3)]!,
+				maxDelay: [10, 10, 100, 600][Math.floor(random() * 4)]!,
+				ordered: random() < 0.5,
+			});
+		} else if (fault === "transfer") {
+			const leader = this.leader();
+			const member = leader ? this.#members.get(leader) : undefined;
+			if (member?.node) {
+				const target = random() < 0.5 ? undefined : this.#pick(this.#running("node"))?.id;
+				member.node.transferLeadership(target).catch(() => undefined);
+				await this.#flush(member);
+			}
+		} else if (fault === "compact") {
+			const member = this.#pick(this.#running("node"));
+			if (member?.node) {
+				member.node.compact(member.node.status().commitIndex - Math.floor(random() * 20)).catch(() => undefined);
+				await this.#flush(member);
+			}
+		} else {
+			const member = this.#pick(this.#running());
+			if (member) this.skew(member.id, 0.97 + random() * 0.06, Math.round((random() - 0.5) * 20_000));
+		}
+	}
+
+	#newMember(id: string, kind: MemberKind): SimulatedMember {
+		const member: SimulatedMember = {
+			id,
+			kind,
+			log: null,
+			record: null,
+			node: null,
+			witness: null,
+			alive: false,
+			incarnation: 0,
+			pausedUntil: 0,
+			clockRate: 1,
+			clockBase: 1000,
+			clockSince: 0,
+			wallOffset: 0,
+			commitSeen: 0,
+			commitChecked: 0,
+			leading: false,
+		};
+		if (kind === "node") {
+			member.log = new FaultyStore();
+		} else {
+			member.record = new WatchedWitnessStore((before, after) => {
+				if (!before) return;
+				const forward =
+					after.term >= before.term &&
+					(after.generation > before.generation ||
+						(after.generation === before.generation && comparePosition(after.lastTerm, after.lastIndex, before.lastTerm, before.lastIndex) >= 0));
+				if (!forward) this.#violate(`Witness ${id} went back from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+			});
+		}
+		return member;
+	}
+
+	#member(id: string): SimulatedMember {
+		const member = this.#members.get(id);
+		if (!member) throw new ClusterError("invalid", `Member ${id} does not exist`);
+		return member;
+	}
+
+	#running(kind?: MemberKind): SimulatedMember[] {
+		return [...this.#members.values()].filter((member) => member.alive && (!kind || member.kind === kind));
+	}
+
+	#pick<T>(items: T[]): T | undefined {
+		return items[Math.floor(this.#random() * items.length)];
+	}
+
+	#clockOf(member: SimulatedMember): number {
+		return member.clockBase + (this.#now - member.clockSince) * member.clockRate;
+	}
+
+	async #boot(member: SimulatedMember, bootstrap: boolean): Promise<void> {
+		const clock: Clock = {
+			now: () => this.#clockOf(member),
+			wall: () => WALL_EPOCH + this.#now + member.wallOffset,
+		};
+		const transport = { send: (to: string, message: Message) => this.#transmit(member.id, to, message) };
+		member.incarnation += 1;
+		member.alive = true;
+		if (member.log) {
+			member.node = new ClusterNode({
+				...this.#options.node,
+				id: member.id,
+				store: member.log,
+				transport,
+				clock,
+				random: this.#random,
+				bootstrap,
+				onEvent: (event) => this.#onEvent(member, event),
+			});
+		} else {
+			const options = { id: member.id, store: member.record!, transport, clock };
+			const electionTimeout = this.#options.node?.electionTimeout;
+			member.witness = new Witness(electionTimeout === undefined ? options : { ...options, electionTimeout });
+		}
+		try {
+			await (member.node ?? member.witness)!.start();
+		} catch (error) {
+			this.#failed(member, error);
+			return;
+		}
+		const incarnation = member.incarnation;
+		const tick = async (): Promise<void> => {
+			if (member.incarnation !== incarnation || !member.alive) return;
+			if (this.#now < member.pausedUntil) {
+				this.#schedule(member.pausedUntil, tick);
+				return;
+			}
+			this.#schedule(this.#now + this.#tickInterval, tick);
+			if (!member.node) return;
+			try {
+				await member.node.tick();
+			} catch (error) {
+				this.#failed(member, error);
+			}
+		};
+		this.#schedule(this.#now + this.#random() * this.#tickInterval, tick);
+	}
+
+	#onEvent(member: SimulatedMember, event: ClusterEvent): void {
+		if (event.type === "role") member.leading = event.role === "leader";
+		if (event.type === "commit") {
+			member.commitSeen = event.index;
+		} else if (event.type === "role" && event.role === "leader" && !this.#forced) {
+			const known = this.#leaders.get(event.term);
+			if (known !== undefined && known !== member.id) this.#violate(`${known} and ${member.id} both led term ${event.term}`);
+			this.#leaders.set(event.term, member.id);
+		}
+	}
+
+	#failed(member: SimulatedMember, error: unknown): void {
+		const injected = error instanceof ClusterError && error.cause instanceof InjectedFault;
+		if (!injected && member.alive) {
+			const cause = error instanceof ClusterError && error.cause instanceof Error ? `: ${error.cause.message}` : "";
+			this.#violate(`${member.id} stopped on its own: ${error instanceof Error ? error.message : String(error)}${cause}`);
+		}
+		this.crash(member.id);
+	}
+
+	async #flush(member: SimulatedMember): Promise<void> {
+		if (!member.node) return;
+		try {
+			await member.node.receive(member.id, { type: "timeoutNow", term: 0 });
+		} catch (error) {
+			this.#failed(member, error);
+		}
+		await settleMicrotasks();
+		this.#afterEvent();
+	}
+
+	#transmit(from: string, to: string, message: Message): void {
+		if (!this.#members.has(to)) return;
+		const network = this.#network;
+		if (this.#random() < network.drop) return;
+		const copies = this.#random() < network.duplicate ? 2 : 1;
+		for (let copy = 0; copy < copies; copy += 1) {
+			let at = this.#now + network.minDelay + this.#random() * Math.max(0, network.maxDelay - network.minDelay);
+			if (network.ordered) {
+				const key = `${from}>${to}`;
+				at = Math.max(at, this.#lastDelivery.get(key) ?? 0);
+				this.#lastDelivery.set(key, at);
+			}
+			const sent = structuredClone(message);
+			this.#schedule(at, () => this.#deliver(from, to, sent));
+		}
+	}
+
+	async #deliver(from: string, to: string, message: Message): Promise<void> {
+		if (this.#blocked.has(`${from}>${to}`)) return;
+		const member = this.#members.get(to);
+		if (!member || !member.alive) return;
+		if (this.#now < member.pausedUntil) {
+			this.#schedule(member.pausedUntil, () => this.#deliver(from, to, message));
+			return;
+		}
+		try {
+			await (member.node ?? member.witness)!.receive(from, message);
+		} catch (error) {
+			this.#failed(member, error);
+		}
+	}
+
+	#schedule(at: number, run: () => Promise<void> | void): void {
+		const event: QueuedEvent = { at: Math.max(at, this.#now), order: (this.#order += 1), run };
+		const events = this.#events;
+		let index = events.length;
+		events.push(event);
+		while (index > 0) {
+			const parent = (index - 1) >> 1;
+			if (!before(event, events[parent]!)) break;
+			events[index] = events[parent]!;
+			index = parent;
+		}
+		events[index] = event;
+	}
+
+	async #step(): Promise<void> {
+		const events = this.#events;
+		const first = events[0]!;
+		const last = events.pop()!;
+		if (events.length > 0) {
+			let index = 0;
+			for (;;) {
+				let child = index * 2 + 1;
+				if (child >= events.length) break;
+				if (child + 1 < events.length && before(events[child + 1]!, events[child]!)) child += 1;
+				if (!before(events[child]!, last)) break;
+				events[index] = events[child]!;
+				index = child;
+			}
+			events[index] = last;
+		}
+		this.#now = Math.max(this.#now, first.at);
+		await first.run();
+		await settleMicrotasks();
+		this.#afterEvent();
+	}
+
+	#afterEvent(): void {
+		const holders: string[] = [];
+		for (const member of this.#members.values()) {
+			if (!member.node || !member.alive) continue;
+			if (member.node.leaseValid()) holders.push(member.id);
+			if (member.commitSeen > member.commitChecked && !this.#forced) this.#verifyCommits(member);
+			if (member.leading) this.#verifyMatches(member);
+		}
+		if (holders.length > 1 && !this.#forced) this.#violate(`${holders.join(" and ")} held a valid lease at the same time`);
+	}
+
+	#verifyMatches(leader: SimulatedMember): void {
+		const status = leader.node!.status();
+		const log = leader.log!.inner;
+		for (const item of status.members) {
+			const other = this.#members.get(item.id);
+			const match = item.matchIndex ?? 0;
+			if (!other || other === leader || match === 0) continue;
+			const expected = match === log.snapshotIndex ? undefined : log.get(match)?.term;
+			if (other.log) {
+				const store = other.log.inner;
+				if (store.hardState.term !== status.term || store.snapshotIndex >= match) continue;
+				const held = store.get(match)?.term;
+				if (held === undefined || (expected !== undefined && held !== expected)) {
+					this.#violate(`${leader.id} counts entry ${match} as held by ${other.id}, which does not hold it`);
+				}
+			} else if (other.witness && expected !== undefined) {
+				const record = other.witness.status();
+				if (
+					record.term === status.term &&
+					record.generation === status.config.generation &&
+					comparePosition(record.lastTerm, record.lastIndex, expected, match) < 0
+				) {
+					this.#violate(`${leader.id} counts entry ${match} as seen by witness ${other.id}, which only saw entry ${record.lastIndex}`);
+				}
+			}
+		}
+	}
+
+	#verifyCommits(member: SimulatedMember): void {
+		const store = member.log!.inner;
+		const upTo = Math.min(member.commitSeen, store.lastIndex);
+		for (let index = Math.max(member.commitChecked + 1, store.snapshotIndex); index <= upTo; index += 1) {
+			const checksum = store.checksum(index)!;
+			const known = this.#ledger.get(index);
+			if (known === undefined) {
+				this.#ledger.set(index, checksum);
+				const entry = store.get(index);
+				if (entry?.kind === "data" && entry.data.byteLength === 4) {
+					const id = readId(entry.data);
+					if (this.#committedWrites.has(id)) this.#violate(`Write ${id} became final twice, at entries ${this.#committedWrites.get(id)} and ${index}`);
+					this.#committedWrites.set(id, index);
+				}
+			} else if (known !== checksum) {
+				this.#violate(`${member.id} made entry ${index} final with a different history than another node`);
+			}
+		}
+		member.commitChecked = Math.max(member.commitChecked, upTo);
+	}
+
+	#votesSettled(): boolean {
+		const leader = this.leader();
+		if (!leader) return false;
+		const status = this.node(leader).status();
+		const desired = desiredVoters(status.config, leader);
+		const voters = votersOf(status.config);
+		if (status.config.members.length !== this.#members.size || voters.length !== desired.size) return false;
+		if (!voters.every((voter) => desired.has(voter.id))) return false;
+		if (!status.members.every((member) => member.kind === "witness" || member.matchIndex === status.lastIndex)) return false;
+		return this.#running("node").every((member) => {
+			const other = member.node!.status();
+			return other.commitIndex === status.lastIndex && other.lastIndex === status.lastIndex;
+		});
+	}
+
+	#converged(): boolean {
+		const leader = this.leader();
+		if (!leader) return false;
+		const status = this.node(leader).status();
+		if (!status.leaseValid || status.degraded || status.commitIndex !== status.lastIndex) return false;
+		if (!status.members.every((member) => member.kind === "witness" || member.matchIndex === status.lastIndex)) return false;
+		const checksum = this.store(leader).checksum();
+		for (const member of this.#running("node")) {
+			const other = member.node!.status();
+			if (other.lastIndex !== status.lastIndex || other.commitIndex !== status.lastIndex || other.term !== status.term) return false;
+			if (member.log!.inner.checksum() !== checksum) return false;
+		}
+		const voters = votersOf(status.config);
+		const desired = desiredVoters(status.config, leader);
+		if (voters.length !== desired.size || !voters.every((voter) => desired.has(voter.id))) return false;
+		return this.#writes.every((write) => write.status !== "pending");
+	}
+
+	#describe(): string {
+		const parts: string[] = [];
+		for (const member of this.#members.values()) {
+			if (member.node) {
+				const status = member.node.status();
+				const voters = votersOf(status.config)
+					.map((voter) => voter.id)
+					.join(",");
+				parts.push(`${member.id} ${status.role} term ${status.term} last ${status.lastIndex} commit ${status.commitIndex} voters ${voters}`);
+			} else if (member.witness) {
+				const status = member.witness.status();
+				parts.push(`${member.id} witness term ${status.term} at ${status.lastTerm}/${status.lastIndex}`);
+			} else {
+				parts.push(`${member.id} stopped`);
+			}
+		}
+		return parts.join(" | ");
+	}
+
+	#violate(message: string): void {
+		if (this.#seen.has(message)) return;
+		this.#seen.add(message);
+		this.#violations.push(`[${Math.round(this.#now)} ms] ${message}`);
+	}
+}
+
+function readId(data: Uint8Array): number {
+	return new DataView(data.buffer, data.byteOffset, 4).getUint32(0);
+}
+
+function before(a: QueuedEvent, b: QueuedEvent): boolean {
+	return a.at < b.at || (a.at === b.at && a.order < b.order);
+}
+
+async function settleMicrotasks(): Promise<void> {
+	for (let i = 0; i < 8; i += 1) await Promise.resolve();
+}
+
+function mulberry(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let value = Math.imul(state ^ (state >>> 15), state | 1);
+		value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+		return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+	};
+}

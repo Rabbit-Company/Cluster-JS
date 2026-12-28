@@ -1,0 +1,56 @@
+{
+	"name": "@rabbit-company/cluster",
+	"version": "0.1.0",
+	"description": "Lightweight clustering for JavaScript servers with leader election, a replicated log, witnesses and leases, tested under simulated crashes and network splits, with no dependencies",
+	"main": "./module/cluster.js",
+	"types": "./module/cluster.d.ts",
+	"exports": {
+		".": {
+			"types": "./module/cluster.d.ts",
+			"default": "./module/cluster.js"
+		},
+		"./testing": {
+			"types": "./module/testing.d.ts",
+			"default": "./module/testing.js"
+		}
+	},
+	"type": "module",
+	"sideEffects": false,
+	"homepage": "https://github.com/Rabbit-Company/Cluster-JS",
+	"funding": "https://rabbit-company.com/donation",
+	"author": "Rabbit Company <info@rabbit-company.com>",
+	"license": "MIT",
+	"private": false,
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"build": "bun run build.ts",
+		"test": "bun test",
+		"typecheck": "tsc --noEmit"
+	},
+	"files": [
+		"module/*.js",
+		"module/*.d.ts"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Rabbit-Company/Cluster-JS.git"
+	},
+	"keywords": [
+		"cluster",
+		"clustering",
+		"high-availability",
+		"failover",
+		"leader-election",
+		"raft",
+		"consensus",
+		"replication",
+		"witness",
+		"lease"
+	],
+	"devDependencies": {
+		"@types/bun": "latest",
+		"typescript": "^5.9.3"
+	}
+}

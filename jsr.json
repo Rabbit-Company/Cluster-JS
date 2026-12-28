@@ -1,0 +1,11 @@
+{
+	"name": "@rabbit-company/cluster",
+	"version": "0.1.0",
+	"exports": {
+		".": "./src/cluster.ts",
+		"./testing": "./src/testing.ts"
+	},
+	"publish": {
+		"include": ["LICENSE", "README.md", "src/**/*.ts"]
+	}
+}
