@@ -322,6 +322,18 @@ await store.migrate(async () => {
 
 A node with a newer schema applies entries from an older leader, and the columns they lack get their defaults. A node that lacks a column or a table of an entry stops and asks to be upgraded, so upgrade the followers first and the leader last. What a migration does to existing rows is not recorded either. Run such a change in `store.unlogged` on every node, or as a normal write on the leader once all nodes have the new schema.
 
+### Leaving the cluster
+
+A member that goes on alone takes the store's tables and triggers out of its database with `removeSqliteLog`, while no store has the database open. Without that, the triggers of a follower would keep refusing writes. Your own tables keep their rows:
+
+```ts
+import { removeSqliteLog } from "@rabbit-company/cluster/sqlite";
+
+removeSqliteLog(database);
+```
+
+A store that opens the database later starts a new log, so the database can become the first node of a new cluster.
+
 | Option          | Default | Meaning                                                                             |
 | --------------- | ------- | ----------------------------------------------------------------------------------- |
 | `database`      |         | A connection for the store alone                                                    |
@@ -381,6 +393,8 @@ const roster = await joinCluster({ code, id: "mail-2", identity, address: "mail-
 const mesh = new Mesh({ id: "mail-2", identity, listen: { port: 8026 }, roster });
 const node = new ClusterNode({ id: "mail-2", store, transport: mesh.transport });
 ```
+
+A member that does not know the address the others reach it at passes `port` in place of `address`. The member that takes the request then records the address it sees the connection come from, with that port, and the roster that comes back holds it.
 
 A witness joins the same way with `kind: "witness"`. A witness keeps no log, so its mesh learns the membership from the nodes it is connected to. Save the roster of every `roster` event and pass it back as `roster` at the next start, so the member knows whom to trust before it hears from anyone. `@rabbit-company/cluster/files` has what a member without a database needs for that: an identity file, a roster file and a witness store, each written so that a crash never leaves half a file.
 
@@ -482,6 +496,16 @@ The content of a file travels over the mesh in pieces. Which files exist is a ta
 ### Turning a single server into a cluster
 
 Files that were in the folder before its first start are kept. `start` sets them aside in `.cluster/legacy` inside the folder, records them in the table one after the other and moves each back to where it was. They stay readable on that node the whole time, and `status().adopted` turns `true` when all of them are recorded. Nothing is copied on that node, the files are only renamed. Files whose names cannot be keys are left in `.cluster/legacy` for you.
+
+### Leaving the cluster
+
+A member that goes on alone hands its folder back with `releaseBlobs`, while no `ClusterBlobs` runs on it. Files that still waited in `.cluster/legacy` return to their places and the `.cluster` folder is removed. When `ClusterBlobs` starts on the folder again later, it treats every file in it as one from before the cluster.
+
+```ts
+import { releaseBlobs } from "@rabbit-company/cluster/blobs";
+
+await releaseBlobs("data/blobs");
+```
 
 ### Methods and options
 

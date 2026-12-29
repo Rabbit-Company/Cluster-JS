@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClusterError, ClusterNode } from "../src/cluster.ts";
 import type { ClusterConfig, Entry, Message } from "../src/cluster.ts";
-import { SqliteLogStore } from "../src/sqlite.ts";
+import { SqliteLogStore, removeSqliteLog } from "../src/sqlite.ts";
 import type { SqliteLogStoreOptions } from "../src/sqlite.ts";
 
 const SCHEMA = `
@@ -775,6 +775,41 @@ describe("schema changes", () => {
 		folders.push(folder);
 		const store = new SqliteLogStore({ database: connect(join(folder, "app.db")), tables: ["missing"] });
 		await expect(store.open()).rejects.toThrow(ClusterError);
+	});
+});
+
+describe("leaving the cluster", () => {
+	test("a database without the store's tables and triggers takes writes again and can start over", async () => {
+		const made = await leader({ blobs: true });
+		await written(made, "INSERT INTO accounts (email) VALUES ('kept@example.com')");
+		made.app.exec("INSERT INTO accounts (email) VALUES ('never-flushed@example.com')");
+		made.store.close();
+
+		expect(removeSqliteLog(made.app)).toBe(true);
+		expect(made.app.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'cluster!_%' ESCAPE '!'").all()).toEqual([]);
+		made.app.exec("INSERT INTO accounts (email) VALUES ('alone@example.com')");
+		expect(made.app.prepare("SELECT email FROM accounts ORDER BY id").all()).toEqual([
+			{ email: "kept@example.com" },
+			{ email: "never-flushed@example.com" },
+			{ email: "alone@example.com" },
+		]);
+		expect(removeSqliteLog(made.app)).toBe(false);
+
+		const again = new SqliteLogStore({ database: made.own, exclude: ["trace"], synchronous: "normal" });
+		const state = await again.open();
+		expect(state.lastIndex).toBe(0);
+		expect(state.hardState.term).toBe(0);
+		expect(made.app.prepare("SELECT COUNT(*) AS n FROM accounts").all()).toEqual([{ n: 3 }]);
+		again.close();
+	});
+
+	test("a follower that leaves no longer refuses writes", async () => {
+		const made = await replica();
+		expect(() => made.app.exec("INSERT INTO accounts (email) VALUES ('refused@example.com')")).toThrow(/does not lead/u);
+		made.store.close();
+		expect(removeSqliteLog(made.app)).toBe(true);
+		made.app.exec("INSERT INTO accounts (email) VALUES ('alone@example.com')");
+		expect(made.app.prepare("SELECT email FROM accounts").all()).toEqual([{ email: "alone@example.com" }]);
 	});
 });
 

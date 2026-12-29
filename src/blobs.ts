@@ -237,6 +237,42 @@ async function readWhole(path: string): Promise<Uint8Array | null> {
 	}
 }
 
+async function restore(from: string, to: string): Promise<void> {
+	let directory;
+	try {
+		directory = await opendir(from);
+	} catch (error) {
+		if (isMissing(error)) return;
+		throw error;
+	}
+	for await (const item of directory) {
+		const source = join(from, item.name);
+		const target = join(to, item.name);
+		if (item.isDirectory()) {
+			await restore(source, target);
+			continue;
+		}
+		if (!item.isFile() || (await stat(target).catch(() => null)) !== null) continue;
+		await mkdir(to, { recursive: true });
+		await rename(source, target);
+	}
+}
+
+/**
+ * Hands a folder back to the application once {@link ClusterBlobs} is done with it for good. Files from before the
+ * cluster that still waited to be recorded return to their places, and the working folder `.cluster` is removed.
+ * Use it on a member that leaves its cluster and goes on alone, while no `ClusterBlobs` runs on the folder. A later
+ * start of `ClusterBlobs` then treats every file in the folder as one from before the cluster.
+ *
+ * @param directory - The folder that held the files.
+ */
+export async function releaseBlobs(directory: string): Promise<void> {
+	const root = resolve(directory);
+	const work = join(root, ".cluster");
+	for (const name of ["moving", "legacy"]) await restore(join(work, name), root);
+	await rm(work, { recursive: true, force: true });
+}
+
 /** Keeps files the same on every node of a cluster. */
 export class ClusterBlobs {
 	readonly #directory: string;

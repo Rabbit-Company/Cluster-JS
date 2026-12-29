@@ -4,13 +4,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ClusterBlobs, isBlobKey } from "../src/blobs.ts";
+import { ClusterBlobs, isBlobKey, releaseBlobs } from "../src/blobs.ts";
 import type { BlobIndex, ClusterBlobsOptions } from "../src/blobs.ts";
 import { ClusterError, ClusterNode, MemoryWitnessStore, Witness } from "../src/cluster.ts";
 import type { ClusterConfig } from "../src/cluster.ts";
 import { loadIdentity } from "../src/files.ts";
 import { Mesh, joinCluster } from "../src/mesh.ts";
-import { SqliteLogStore } from "../src/sqlite.ts";
+import { SqliteLogStore, removeSqliteLog } from "../src/sqlite.ts";
 
 interface Server {
 	id: string;
@@ -852,6 +852,58 @@ describe("files from before the cluster", () => {
 		await until(async () => (await again.blobs.status()).adopted, "the old files to be recorded");
 		await until(() => existsSync(join(root, "many")) && readdirSync(join(root, "many")).length === 150, "every file to be back");
 		for (const index of [0, 77, 149]) expect(text(await again.blobs.get(`many/${index}.txt`))).toBe(`content ${index}`);
+	});
+});
+
+describe("leaving the cluster", () => {
+	test("a folder that is handed back holds every file and can join a new cluster later", async () => {
+		const folder = emptyFolder();
+		const root = join(folder, "blobs");
+		plant(root, "old/a.txt", "from before");
+		const first = await server("b1", { folder });
+		await until(() => first.node.status().role === "leader", "the leader");
+		await first.blobs.put("new/b.txt", encoder.encode("from the cluster"));
+		await until(async () => (await first.blobs.status()).adopted, "the old files to be recorded");
+		await until(async () => (await first.blobs.status()).queued === 0, "an empty list");
+		await first.stop();
+
+		await releaseBlobs(root);
+		const database = new Database(join(folder, "app.db"));
+		expect(removeSqliteLog(database)).toBe(true);
+		database.close();
+		expect(existsSync(join(root, ".cluster"))).toBe(false);
+		expect(readFileSync(join(root, "old", "a.txt"), "utf8")).toBe("from before");
+		expect(readFileSync(join(root, "new", "b.txt"), "utf8")).toBe("from the cluster");
+		plant(root, "alone/c.txt", "written alone");
+
+		const again = await server("b1", { folder });
+		await until(async () => (await again.blobs.status()).adopted, "the files to be recorded again");
+		await until(async () => (await again.blobs.status()).queued === 0, "an empty list");
+		for (const [key, content] of [
+			["old/a.txt", "from before"],
+			["new/b.txt", "from the cluster"],
+			["alone/c.txt", "written alone"],
+		] as const) {
+			expect(text(await again.blobs.get(key))).toBe(content);
+			expect(onDisk(again, key)).toBe(content);
+		}
+		expect(again.errors).toEqual([]);
+	});
+
+	test("files that still waited to be recorded return to their places", async () => {
+		const root = join(emptyFolder(), "blobs");
+		plant(root, ".cluster/legacy/mail/a.eml", "waiting");
+		plant(root, ".cluster/legacy/mail/b.eml", "older copy");
+		plant(root, ".cluster/moving/top.txt", "half moved");
+		plant(root, ".cluster/incoming/abc.part", "unfinished");
+		plant(root, "mail/b.eml", "newer copy");
+		await releaseBlobs(root);
+		expect(existsSync(join(root, ".cluster"))).toBe(false);
+		expect(readFileSync(join(root, "mail", "a.eml"), "utf8")).toBe("waiting");
+		expect(readFileSync(join(root, "mail", "b.eml"), "utf8")).toBe("newer copy");
+		expect(readFileSync(join(root, "top.txt"), "utf8")).toBe("half moved");
+		await releaseBlobs(root);
+		await releaseBlobs(join(root, "missing"));
 	});
 });
 

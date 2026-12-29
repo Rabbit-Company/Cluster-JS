@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- `port` for `joinCluster`. A member that does not know its own address names the port it listens on, and the member that takes the request records the address it sees the connection come from.
+- `removeSqliteLog` in `./sqlite`, which takes the store's tables and triggers out of a database that leaves its cluster and goes on alone.
+- `releaseBlobs` in `./blobs`, which hands the folder of such a member back: files that still waited to be recorded return to their places and the `.cluster` folder is removed.
+
 ## [0.1.1] - 2026-12-28
 
 ### Changed

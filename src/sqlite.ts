@@ -62,6 +62,35 @@ export interface SqliteDatabase {
 	prepare(sql: string): SqliteStatement;
 }
 
+/**
+ * Removes everything a {@link SqliteLogStore} keeps in a database: its own tables and the triggers that record
+ * changes. Use it on a database that leaves its cluster and goes on alone, while no store has it open. The rows of
+ * your own tables stay as they are, also the ones that were written but never flushed.
+ *
+ * @param database - A connection to the database.
+ * @returns `true` when there was something to remove.
+ */
+export function removeSqliteLog(database: SqliteDatabase): boolean {
+	const found = database
+		.prepare(
+			`SELECT type, name FROM sqlite_master
+			WHERE (type = 'trigger' AND name LIKE 'cluster!_%' ESCAPE '!')
+			OR (type = 'table' AND name IN ('cluster_control', 'cluster_log', 'cluster_pending', 'cluster_blobs', 'cluster_blob_tasks'))
+			ORDER BY type DESC`,
+		)
+		.all() as Array<{ type: string; name: string }>;
+	if (found.length === 0) return false;
+	database.exec("BEGIN IMMEDIATE");
+	try {
+		for (const item of found) database.exec(`DROP ${item.type === "trigger" ? "TRIGGER" : "TABLE"} IF EXISTS ${quoteName(item.name)}`);
+		database.exec("COMMIT");
+	} catch (error) {
+		database.exec("ROLLBACK");
+		throw error;
+	}
+	return true;
+}
+
 /** Options of a {@link SqliteLogStore}. */
 export interface SqliteLogStoreOptions {
 	/** A connection for the store alone. Open a second one to the same file for your application. */

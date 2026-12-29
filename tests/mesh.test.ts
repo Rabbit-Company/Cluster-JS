@@ -537,6 +537,25 @@ describe("joining", () => {
 		expect(confirmation.copies).toBe(1);
 	}, 30_000);
 
+	test("a member that names only its port is recorded at the address the other side sees", async () => {
+		const first = await runNode("n1", { bootstrap: true });
+		await until(() => first.node.status().role === "leader", "the first leader");
+		const identity = await generateIdentity("n2");
+		const second = await runNode("n2", { identity });
+		const port = second.mesh.port as number;
+		const roster = await joinCluster({ code: first.mesh.createJoinCode(), id: "n2", identity, port });
+		expect(roster.members.find((member) => member.id === "n2")?.address).toBe(`127.0.0.1:${port}`);
+		second.mesh.setRoster(roster);
+		await until(() => second.node.status().config.members.length === 2, "the second node to learn the membership");
+		expect(first.node.status().config.members.find((member) => member.id === "n2")?.address).toBe(`127.0.0.1:${port}`);
+
+		const third = await generateIdentity("n3");
+		const named = await joinCluster({ code: first.mesh.createJoinCode(), id: "n3", identity: third, address: "node-3.example:7000", port: 7001 });
+		expect(named.members.find((member) => member.id === "n3")?.address).toBe("node-3.example:7000");
+		const fourth = await generateIdentity("n4");
+		await expect(joinCluster({ code: first.mesh.createJoinCode(), id: "n4", identity: fourth, port: 0 })).rejects.toMatchObject({ code: "invalid" });
+	}, 30_000);
+
 	test("a join code works once, for one identity, and not after it expired", async () => {
 		const first = await runNode("n1", { bootstrap: true });
 		await until(() => first.node.status().role === "leader", "the first leader");

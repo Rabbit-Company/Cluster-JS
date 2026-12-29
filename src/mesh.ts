@@ -147,6 +147,11 @@ export interface JoinOptions {
 	identity: Identity;
 	/** Where the others reach the new member. Leave it off for a member that only dials out. */
 	address?: string;
+	/**
+	 * The port the new member listens on. Without an `address`, the member that takes the request then records the
+	 * address it sees the connection come from, together with this port. The roster that comes back holds the result.
+	 */
+	port?: number;
 	/** Milliseconds to wait for the answer. Default: 30000. */
 	timeout?: number;
 }
@@ -381,6 +386,17 @@ interface Candidate {
 	kind: MemberKind;
 	address?: string;
 	fingerprint: string;
+}
+
+function isPort(value: unknown): value is number {
+	return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 65535;
+}
+
+function seenAddress(remote: string | undefined, port: unknown): string | undefined | null {
+	if (!isPort(port)) return null;
+	if (!remote) return undefined;
+	const host = (remote.startsWith("::ffff:") && remote.includes(".") ? remote.slice(7) : remote).split("%")[0] as string;
+	return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
 function isCandidate(value: unknown): value is Candidate {
@@ -1129,8 +1145,10 @@ export class Mesh {
 		const reply = (body: unknown): void => this.#finish(link, frame(FRAME.joinReply, json(body)));
 		const refused = { ok: false, code: "refused", message: "The join code is wrong, used or expired" };
 		const secret = isRecord(value) && typeof value.secret === "string" ? fromBase64Url(value.secret) : null;
-		const candidate = isRecord(value) ? { id: value.id, kind: value.kind, address: value.address, fingerprint: link.fingerprint } : null;
-		if (!secret || secret.length !== JOIN_SECRET_BYTES || !isCandidate(candidate)) {
+		const seen = isRecord(value) && value.address === undefined && value.port !== undefined;
+		const address = isRecord(value) ? (seen ? seenAddress(link.socket.remoteAddress, value.port) : value.address) : undefined;
+		const candidate = isRecord(value) ? { id: value.id, kind: value.kind, address, fingerprint: link.fingerprint } : null;
+		if (!secret || secret.length !== JOIN_SECRET_BYTES || address === null || !isCandidate(candidate)) {
 			reply({ ok: false, code: "invalid", message: "The join request is not well formed" });
 			return;
 		}
@@ -1242,6 +1260,7 @@ export async function joinCluster(options: JoinOptions): Promise<Roster> {
 	if (!target) throw new ClusterError("invalid", "This is not a join code");
 	if (!isLabel(options.id)) throw new ClusterError("invalid", "A member needs an id of 1 to 255 characters without control characters");
 	if (options.address !== undefined && !parseAddress(options.address)) throw new ClusterError("invalid", "The address must be host:port");
+	if (options.port !== undefined && !isPort(options.port)) throw new ClusterError("invalid", "The port must be a number from 1 to 65535");
 	const timeout = positive(options.timeout, 30_000, "timeout");
 	const groups = supportedGroups();
 
@@ -1282,6 +1301,7 @@ export async function joinCluster(options: JoinOptions): Promise<Roster> {
 			}
 			const request: Record<string, unknown> = { secret, id: options.id, kind: options.kind ?? "node" };
 			if (options.address !== undefined) request.address = options.address;
+			else if (options.port !== undefined) request.port = options.port;
 			opened.write(frame(FRAME.join, json(request)));
 		});
 		opened.on("data", (chunk: Buffer) => {
