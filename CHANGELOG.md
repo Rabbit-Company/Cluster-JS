@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+
+- The npm package of 0.3.0 left out part of its type declarations, so TypeScript projects saw `any` for most of the package. They are complete again, and the build now fails when a declaration is missing.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
