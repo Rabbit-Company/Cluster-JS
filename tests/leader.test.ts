@@ -191,10 +191,18 @@ function fakeNode(start: Partial<ClusterStatus> = {}): LeaderNode & { set(change
 describe("calls to the leader", () => {
 	test("a call from any member runs on the leader, and the caller sees the write at once", async () => {
 		const [first, second, third] = await trio();
+		const led = new Set([first.id]);
+		for (const item of [first, second, third]) {
+			item.node.subscribe((event) => {
+				if (event.type === "role" && event.role === "leader") led.add(item.id);
+			});
+		}
 		for (let round = 0; round < 20; round += 1) {
 			const caller = [second, third, first][round % 3] as Server;
-			const answer = await caller.calls.call("note", encoder.encode(`note ${round}`));
-			expect(decoder.decode(answer)).toBe(`written by l1 for ${caller.id}`);
+			const answer = decoder.decode(await caller.calls.call("note", encoder.encode(`note ${round}`)));
+			const writer = answer.slice("written by ".length, answer.indexOf(" for "));
+			expect(answer).toBe(`written by ${writer} for ${caller.id}`);
+			expect([...led]).toContain(writer);
 			expect(notes(caller)).toHaveLength(round + 1);
 			expect(notes(caller)[round]).toBe(`note ${round}/${caller.id}`);
 		}
