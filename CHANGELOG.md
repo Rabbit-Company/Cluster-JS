@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- A ready-made witness that serves every cluster built on this package. It runs as the `cluster-witness` command of the package, as a single program attached to every release for Linux, macOS and Windows, and as the Docker image `rabbitcompany/cluster-witness`.
+- `startWitness` in `./witness-server`, which runs a whole witness from one folder: its name, its identity, its place in the cluster and its votes.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

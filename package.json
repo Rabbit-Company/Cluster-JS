@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/cluster",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Lightweight clustering for JavaScript servers with leader election, a replicated log, witnesses and leases, tested under simulated crashes and network splits, with no dependencies",
 	"main": "./module/cluster.js",
 	"types": "./module/cluster.d.ts",
@@ -32,7 +32,14 @@
 		"./leader": {
 			"types": "./module/leader.d.ts",
 			"default": "./module/leader.js"
+		},
+		"./witness-server": {
+			"types": "./module/witness-server.d.ts",
+			"default": "./module/witness-server.js"
 		}
+	},
+	"bin": {
+		"cluster-witness": "./module/cluster-witness.js"
 	},
 	"type": "module",
 	"sideEffects": false,
@@ -46,6 +53,7 @@
 	},
 	"scripts": {
 		"build": "bun run build.ts",
+		"build:witness": "bun build --compile --minify ./src/cluster-witness.ts --outfile dist/cluster-witness",
 		"test": "bun test",
 		"typecheck": "bun check"
 	},

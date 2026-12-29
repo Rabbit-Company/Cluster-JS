@@ -11,6 +11,7 @@ Lightweight clustering for JavaScript servers. Several instances of your server 
 - Leader election with pre-vote, so a node that was cut off cannot disturb a healthy cluster when it comes back
 - A replicated log where a write is confirmed after one round trip
 - Witnesses that vote but hold no data, so two servers and one small witness survive the loss of any one of them
+- A ready-made witness as a command, a single program and a Docker image, the same for every cluster built on this package
 - A leader that keeps working alone when its only follower stops, and tells you that it is degraded
 - Leader leases on steady clocks, so the leader can answer reads and run jobs without asking anyone
 - Membership changes while the cluster runs, with the number of voters kept odd for you
@@ -138,6 +139,61 @@ links.onMessage((from, message) => witness.receive(from, message));
 ```
 
 Add it from the leader with `node.addMember({ id: "witness-1", kind: "witness" })`. A witness never votes for a node that missed confirmed writes, and it can never lead.
+
+### The ready-made witness
+
+A witness knows nothing about your application, so the same one works for every cluster that uses the [mesh](#the-mesh) of this package. It comes as a Docker image, as a single program and as a command of this package. All three take a [join code](#joining-with-a-code) from a member of the cluster on their first start and keep their place in one folder from then on.
+
+With Docker:
+
+```sh
+docker run -d --name cluster-witness --restart unless-stopped \
+  -p 8026:8026 -v cluster-witness:/data \
+  -e CLUSTER_JOIN='<join code>' \
+  rabbitcompany/cluster-witness
+```
+
+As a single program with nothing to install. Every [release](https://github.com/Rabbit-Company/Cluster-JS/releases/latest) has it for Linux and macOS on x64 and arm64 and for Windows on x64, with a `SHA256SUMS` file to check the download against. The Linux files ending in `-musl` are for Alpine:
+
+```sh
+curl -LO https://github.com/Rabbit-Company/Cluster-JS/releases/latest/download/cluster-witness-linux-x64
+chmod +x cluster-witness-linux-x64
+CLUSTER_JOIN='<join code>' ./cluster-witness-linux-x64 --data /var/lib/cluster-witness
+```
+
+Or with the package on Bun or Node.js:
+
+```sh
+bunx --package @rabbit-company/cluster cluster-witness --join '<join code>' --data ./witness-data
+npx --package @rabbit-company/cluster cluster-witness --join '<join code>' --data ./witness-data
+```
+
+| Option                    | Environment variable       | Default                                      | Description                                                                               |
+| ------------------------- | -------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `--join <code>`           | `CLUSTER_JOIN`             | none                                         | Join code from a member of the cluster. Needed on the first start only                    |
+| `--data <folder>`         | `CLUSTER_DATA`             | `./data`, and `/data` in the image           | Folder for the name, the identity, the members and the votes of the witness               |
+| `--port <port>`           | `CLUSTER_PORT`             | `8026`                                       | Port to listen on                                                                         |
+| `--host <address>`        | `CLUSTER_HOST`             | `0.0.0.0`                                    | Address to listen on                                                                      |
+| `--address <host:port>`   | `CLUSTER_ADDRESS`          | the address the cluster sees it connect from | Where the other members reach the witness. Set it behind NAT or when the port is mapped   |
+| `--name <name>`           | `CLUSTER_NAME`             | chosen on the first start                    | Name of the witness in the cluster. It cannot change once the witness is a member         |
+| `--election-timeout <ms>` | `CLUSTER_ELECTION_TIMEOUT` | `2000`                                       | The `electionTimeout` of the nodes. Set it only when the cluster does not use the default |
+
+An option on the command line wins over its environment variable. The witness listens before it joins, so a port that is taken never costs a join code. Once it is a member the join code is not read again and can be removed.
+
+The members reach the witness on its port and the witness reaches them on theirs, so open both between the machines and keep them closed to everyone else. Every connection is TLS 1.3 between pinned certificates, as described under [What the mesh checks](#what-the-mesh-checks).
+
+Everything the witness needs is in its data folder. Keep the folder across restarts and upgrades. To move a witness to another cluster, or to bring back one that was removed, stop it, empty the folder and start it with a new code. A witness whose folder is lost joins again the same way, after the old one is removed from the cluster.
+
+To run a witness inside a program of your own, call what the command calls:
+
+```ts
+import { startWitness } from "@rabbit-company/cluster/witness-server";
+
+const witness = await startWitness({ directory: "data", joinCode: process.env.CLUSTER_JOIN, port: 8026 });
+console.log(`${witness.id} listens on port ${witness.port}`);
+
+await witness.stop();
+```
 
 ## Membership and handover
 

@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/cluster",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"exports": {
 		".": "./src/cluster.ts",
 		"./testing": "./src/testing.ts",
@@ -8,7 +8,8 @@
 		"./sqlite": "./src/sqlite.ts",
 		"./files": "./src/files.ts",
 		"./blobs": "./src/blobs.ts",
-		"./leader": "./src/leader.ts"
+		"./leader": "./src/leader.ts",
+		"./witness-server": "./src/witness-server.ts"
 	},
 	"publish": {
 		"include": ["LICENSE", "README.md", "src/**/*.ts"]
