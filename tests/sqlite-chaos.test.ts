@@ -8,6 +8,7 @@ const SEEDS = Number(process.env.CLUSTER_SQLITE_SEEDS ?? 8);
 const FIRST_SEED = Number(process.env.CLUSTER_SQLITE_FIRST_SEED ?? 1);
 const ACCOUNTS = 8;
 const TOTAL = ACCOUNTS * 1000;
+const LOCAL: Record<string, string[]> = { bank: ["seen"], blobs: ["mark"] };
 
 interface Member {
 	id: string;
@@ -18,6 +19,7 @@ interface Member {
 	run: number;
 	held: Map<string, string | null>;
 	stamps: Map<string, { task: number; stamp: number }>;
+	seen: Map<number, number>;
 }
 
 interface Write {
@@ -40,7 +42,9 @@ function dump(database: Database): string {
 	const tables = ["bank", "ledger", "blobs", "cluster_blobs"];
 	const out: string[] = [];
 	for (const table of tables) {
-		const columns = (database.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map((column) => column.name);
+		const columns = (database.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>)
+			.map((column) => column.name)
+			.filter((column) => !LOCAL[table]?.includes(column));
 		const line = columns.map((column) => `quote("${column}")`).join(" || ',' || ");
 		const rows = database.prepare(`SELECT ${line} AS line FROM "${table}" ORDER BY line`).all() as Array<{ line: string }>;
 		out.push(`${table}:${rows.map((row) => row.line).join("|")}`);
@@ -71,9 +75,9 @@ class Cluster {
 	async add(id: string, bootstrap: boolean): Promise<Member> {
 		const database = new Database(":memory:");
 		database.exec(`
-			CREATE TABLE bank (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+			CREATE TABLE bank (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
 			CREATE TABLE ledger (id INTEGER PRIMARY KEY, node TEXT NOT NULL, note TEXT);
-			CREATE TABLE blobs (owner INTEGER NOT NULL, part INTEGER NOT NULL, body BLOB, PRIMARY KEY (owner, part)) WITHOUT ROWID;
+			CREATE TABLE blobs (owner INTEGER NOT NULL, part INTEGER NOT NULL, body BLOB, mark INTEGER, PRIMARY KEY (owner, part)) WITHOUT ROWID;
 		`);
 		const member: Member = {
 			id,
@@ -84,6 +88,7 @@ class Cluster {
 			run: 0,
 			held: new Map(),
 			stamps: new Map(),
+			seen: new Map(),
 		};
 		this.members.set(id, member);
 		await this.boot(member, bootstrap);
@@ -91,7 +96,7 @@ class Cluster {
 	}
 
 	async boot(member: Member, bootstrap = false): Promise<void> {
-		member.store = new SqliteLogStore({ database: member.database, synchronous: "normal", maxEntryBytes: 2048, blobs: true });
+		member.store = new SqliteLogStore({ database: member.database, synchronous: "normal", maxEntryBytes: 2048, blobs: true, localColumns: LOCAL });
 		member.node = new ClusterNode({
 			id: member.id,
 			store: member.store,
@@ -209,6 +214,23 @@ class Cluster {
 			);
 	}
 
+	touch(member: Member): void {
+		const id = 1 + Math.floor(this.random() * ACCOUNTS);
+		const owner = Math.floor(this.random() * (this.writes.length + 1));
+		const row = member.database.prepare("SELECT seen FROM bank WHERE id = ?").all(id)[0] as { seen: number } | undefined;
+		member.database.prepare("UPDATE blobs SET mark = ? WHERE owner = ?").run(this.now, owner);
+		if (!row) {
+			member.seen.delete(id);
+			return;
+		}
+		const known = member.seen.get(id);
+		if (known !== undefined && known !== row.seen) {
+			throw new Error(`${member.id} holds ${row.seen} in a local column of account ${id}, where it wrote ${known} itself`);
+		}
+		member.database.prepare("UPDATE bank SET seen = seen + 1 WHERE id = ?").run(id);
+		member.seen.set(id, row.seen + 1);
+	}
+
 	file(member: Member): void {
 		const key = `file-${String(Math.floor(this.random() * 12)).padStart(2, "0")}`;
 		const run = member.run;
@@ -324,6 +346,9 @@ async function scenario(seed: number): Promise<{ confirmed: number; discarded: n
 				if (target?.up) cluster.file(target);
 			}
 			if (cluster.random() < 0.5) await cluster.work(cluster.members.get(ids[Math.floor(cluster.random() * ids.length)] as string) as Member);
+			for (const member of cluster.members.values()) {
+				if (member.up && cluster.random() < 0.7) cluster.touch(member);
+			}
 			await cluster.run(40 + Math.floor(cluster.random() * 120));
 			cluster.check();
 		}
@@ -348,6 +373,10 @@ async function scenario(seed: number): Promise<{ confirmed: number; discarded: n
 		if (member.store.lastIndex !== leader.store.lastIndex)
 			throw new Error(`${member.id} ends at ${member.store.lastIndex}, the leader at ${leader.store.lastIndex}`);
 		if (dump(member.database) !== expected) throw new Error(`${member.id} holds other rows than the leader`);
+		for (const [id, known] of member.seen) {
+			const row = member.database.prepare("SELECT seen FROM bank WHERE id = ?").all(id)[0] as { seen: number } | undefined;
+			if (row?.seen !== known) throw new Error(`${member.id} ends with ${row?.seen} in a local column of account ${id}, where it wrote ${known} itself`);
+		}
 		const pending = member.database.prepare("SELECT COUNT(*) AS n FROM cluster_pending").all()[0] as { n: number };
 		if (pending.n !== 0) throw new Error(`${member.id} still holds changes that were never recorded`);
 		for (let pass = 0; pass < 3; pass += 1) await cluster.work(member);
@@ -363,6 +392,8 @@ async function scenario(seed: number): Promise<{ confirmed: number; discarded: n
 		}
 	}
 	const held = new Set((leader.database.prepare("SELECT id FROM ledger").all() as Array<{ id: number }>).map((row) => row.id));
+	const touched = [...cluster.members.values()].reduce((sum, member) => sum + member.seen.size, 0);
+	if (touched < ACCOUNTS) throw new Error(`Only ${touched} local values were written, too few to tell anything`);
 	const counts = { confirmed: 0, discarded: 0, unknown: 0, installs: cluster.installs, undone: cluster.undone, files: cluster.acted };
 	for (const write of cluster.writes) {
 		if (write.outcome === "confirmed") {

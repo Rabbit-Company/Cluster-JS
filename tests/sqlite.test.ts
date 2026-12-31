@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { ClusterError, ClusterNode } from "../src/cluster.ts";
 import type { ClusterConfig, Entry, Message } from "../src/cluster.ts";
 import { SqliteLogStore, removeSqliteLog } from "../src/sqlite.ts";
-import type { SqliteLogStoreOptions } from "../src/sqlite.ts";
+import type { SqliteChange, SqliteLogStoreOptions } from "../src/sqlite.ts";
 
 const SCHEMA = `
 	CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, balance REAL, avatar BLOB, big INTEGER, note);
@@ -776,6 +776,263 @@ describe("schema changes", () => {
 		const store = new SqliteLogStore({ database: connect(join(folder, "app.db")), tables: ["missing"] });
 		await expect(store.open()).rejects.toThrow(ClusterError);
 	});
+});
+
+const LOCAL = { accounts: ["note", "big"], folders: ["uid_next"], notes: ["seen"] };
+const LOCAL_SCHEMA = SCHEMA.replace("CREATE TABLE notes (body TEXT);", "CREATE TABLE notes (body TEXT, seen INTEGER);");
+
+function rows(database: Database, sql: string): unknown[] {
+	return database.prepare(sql).all();
+}
+
+describe("local columns", () => {
+	test("a write to local columns alone is taken on every node and never recorded", async () => {
+		const first = await leader({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		const second = await replica({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		await written(first, "INSERT INTO accounts (email, balance, note) VALUES ('a@example.com', 1, 'seed')");
+		await ship(first, second);
+
+		const mark = first.store.mark();
+		first.app.exec("UPDATE accounts SET note = 'leader', big = 7 WHERE id = 1");
+		expect(await first.store.flush(mark)).toBeNull();
+		expect(first.store.lastIndex).toBe(1);
+
+		second.app.exec("UPDATE accounts SET note = 'follower', big = big IS NULL WHERE id = 1");
+		second.app.exec("INSERT INTO accounts (id, email) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET big = 9");
+		expect(rows(second.app, "SELECT balance, note, big FROM accounts")).toEqual([{ balance: 1, note: "follower", big: 9 }]);
+		expect(() => second.app.exec("UPDATE accounts SET balance = 2")).toThrow(/does not lead/u);
+		expect(() => second.app.exec("UPDATE accounts SET note = 'both', balance = 2")).toThrow(/does not lead/u);
+		expect(() => second.app.exec("DELETE FROM accounts")).toThrow(/does not lead/u);
+		expect(rows(second.app, "SELECT balance, note FROM accounts")).toEqual([{ balance: 1, note: "follower" }]);
+	});
+
+	test("a new row starts with the leader's values, and later changes of the leader leave them alone", async () => {
+		const first = await leader({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		const second = await replica({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		await written(first, "INSERT INTO accounts (email, balance, note, big) VALUES ('a@example.com', 1, 'seed', 5)");
+		await written(first, "INSERT INTO folders (account_id, name, uid_next) VALUES (1, 'Inbox', 40)");
+		await written(first, "INSERT INTO notes (body, seen) VALUES ('hello', 3)");
+		await ship(first, second);
+		expect(rows(second.app, "SELECT note, big FROM accounts")).toEqual([{ note: "seed", big: 5 }]);
+		expect(rows(second.app, "SELECT uid_next FROM folders")).toEqual([{ uid_next: 40 }]);
+		expect(rows(second.app, "SELECT seen FROM notes")).toEqual([{ seen: 3 }]);
+
+		second.app.exec("UPDATE accounts SET note = 'mine', big = 6; UPDATE folders SET uid_next = 41; UPDATE notes SET seen = 4");
+		await written(first, "UPDATE accounts SET balance = 2, note = 'leader', big = 8");
+		await written(first, "UPDATE folders SET name = 'Archive', uid_next = 99");
+		await written(first, "UPDATE notes SET body = 'changed', seen = 100");
+		await ship(first, second);
+		expect(rows(first.app, "SELECT balance, note, big FROM accounts")).toEqual([{ balance: 2, note: "leader", big: 8 }]);
+		expect(rows(second.app, "SELECT balance, note, big FROM accounts")).toEqual([{ balance: 2, note: "mine", big: 6 }]);
+		expect(rows(second.app, "SELECT name, uid_next FROM folders")).toEqual([{ name: "Archive", uid_next: 41 }]);
+		expect(rows(second.app, "SELECT body, seen FROM notes")).toEqual([{ body: "changed", seen: 4 }]);
+	});
+
+	test("a row that arrives again keeps the local columns the node already holds", async () => {
+		const first = await leader({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		const second = await replica({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		await second.store.unlogged((database) => {
+			database.exec("INSERT INTO accounts (id, email, balance, note) VALUES (1, 'old@example.com', 0, 'mine')");
+		});
+		await written(first, "INSERT INTO accounts (email, balance, note) VALUES ('a@example.com', 1, 'seed')");
+		await ship(first, second);
+		expect(rows(second.app, "SELECT email, balance, note FROM accounts")).toEqual([{ email: "a@example.com", balance: 1, note: "mine" }]);
+	});
+
+	test("taking changes back leaves local columns alone", async () => {
+		const first = await leader({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		const second = await replica({ localColumns: LOCAL }, LOCAL_SCHEMA);
+		await written(first, "INSERT INTO accounts (email, balance, note) VALUES ('a@example.com', 1, 'seed')");
+		await ship(first, second);
+		await written(first, "UPDATE accounts SET balance = 2");
+		await ship(first, second);
+		second.app.exec("UPDATE accounts SET note = 'mine'");
+		await second.store.truncate(2);
+		expect(rows(second.app, "SELECT balance, note FROM accounts")).toEqual([{ balance: 1, note: "mine" }]);
+
+		first.app.exec("UPDATE accounts SET balance = 3, note = 'kept'");
+		first.app.exec("UPDATE accounts SET note = 'kept twice'");
+		await first.store.saveHardState({ term: 2, votedFor: null, leading: false });
+		expect(rows(first.app, "SELECT balance, note FROM accounts")).toEqual([{ balance: 2, note: "kept twice" }]);
+	});
+
+	for (const pieces of [false, true]) {
+		test(`a snapshot ${pieces ? "in pieces " : ""}keeps the local columns of rows the node already holds`, async () => {
+			const first = await leader({ localColumns: LOCAL }, LOCAL_SCHEMA);
+			const second = await replica({ localColumns: LOCAL }, LOCAL_SCHEMA);
+			await first.store.appendLocal(1, [{ kind: "config", config }]);
+			await written(first, "INSERT INTO accounts (email, balance, note) VALUES ('a@example.com', 1, 'seed a'), ('b@example.com', 2, 'seed b')");
+			await written(first, "INSERT INTO folders (account_id, name, uid_next) VALUES (1, 'Inbox', 10), (2, 'Inbox', 20)");
+			await written(first, "INSERT INTO notes (body, seen) VALUES ('one', 1), ('two', 2)");
+			first.store.commit(4);
+
+			await second.store.unlogged((database) => {
+				database.exec("INSERT INTO accounts (id, email, balance, note) VALUES (1, 'old@example.com', 0, 'mine'), (7, 'gone@example.com', 0, 'gone')");
+				database.exec("INSERT INTO folders (account_id, name, uid_next) VALUES (2, 'Inbox', 77)");
+				database.exec("INSERT INTO notes (rowid, body, seen) VALUES (2, 'old', 55)");
+			});
+
+			if (pieces) await transfer(first, second, 64);
+			else await second.store.install({ ...(await first.store.snapshot(4)), config });
+
+			expect(rows(second.app, "SELECT id, email, balance, note FROM accounts ORDER BY id")).toEqual([
+				{ id: 1, email: "a@example.com", balance: 1, note: "mine" },
+				{ id: 2, email: "b@example.com", balance: 2, note: "seed b" },
+			]);
+			expect(rows(second.app, "SELECT account_id, uid_next FROM folders ORDER BY account_id")).toEqual([
+				{ account_id: 1, uid_next: 10 },
+				{ account_id: 2, uid_next: 77 },
+			]);
+			expect(rows(second.app, "SELECT rowid, body, seen FROM notes ORDER BY rowid")).toEqual([
+				{ rowid: 1, body: "one", seen: 1 },
+				{ rowid: 2, body: "two", seen: 55 },
+			]);
+			second.app.exec("UPDATE accounts SET note = 'still local'");
+			expect(() => second.app.exec("UPDATE accounts SET balance = 9")).toThrow(/does not lead/u);
+		});
+	}
+
+	test("a key column cannot be local, and names that match nothing are skipped", async () => {
+		const made = await replica({ localColumns: { missing: ["x"], accounts: ["nope", "note"] } });
+		made.app.exec("UPDATE accounts SET note = 'fine'");
+		for (const localColumns of [{ accounts: ["id"] }, { folders: ["name"] }] as Array<Record<string, string[]>>) {
+			const folder = mkdtempSync(join(tmpdir(), "cluster-sqlite-"));
+			folders.push(folder);
+			const database = connect(join(folder, "app.db"));
+			database.exec(SCHEMA);
+			const store = new SqliteLogStore({ database, localColumns });
+			await expect(store.open()).rejects.toThrow(/primary key/u);
+		}
+	});
+
+	test("a column becomes local or copied again when the option changes", async () => {
+		const first = await leader();
+		await written(first, "INSERT INTO accounts (email, note) VALUES ('a@example.com', 'copied')");
+		first.store.close();
+		const again = new SqliteLogStore({ database: first.own, exclude: ["trace"], localColumns: { accounts: ["note"] } });
+		await again.open();
+		await again.saveHardState({ term: 2, votedFor: "a", leading: true });
+		const mark = again.mark();
+		first.app.exec("UPDATE accounts SET note = 'local now'");
+		expect(await again.flush(mark)).toBeNull();
+		first.app.exec("UPDATE accounts SET balance = 4");
+		expect(await again.flush(mark)).not.toBeNull();
+	});
+});
+
+describe("telling the application what changed", () => {
+	test("changes of the leader are reported with their keys once they are visible", async () => {
+		const first = await leader();
+		const seen: SqliteChange[] = [];
+		const visible: unknown[] = [];
+		const second = await replica({
+			onChange: (change) => {
+				seen.push(change);
+				visible.push(second.app.prepare("SELECT COUNT(*) AS n FROM accounts").all());
+			},
+		});
+		const told: SqliteChange[] = [];
+		first.store.subscribe((change) => told.push(change));
+
+		await written(first, "INSERT INTO accounts (email, big) VALUES ('a@example.com', 1), ('b@example.com', 2)");
+		await written(first, "INSERT INTO folders (account_id, name) VALUES (1, 'In''box'); INSERT INTO notes (body) VALUES ('n')");
+		await ship(first, second);
+		expect(seen).toEqual([
+			{
+				cause: "applied",
+				tables: ["accounts", "folders", "notes"],
+				rows: [
+					{ table: "accounts", op: "insert", key: [1] },
+					{ table: "accounts", op: "insert", key: [2] },
+					{ table: "folders", op: "insert", key: [1, "In'box"] },
+					{ table: "notes", op: "insert", key: [1] },
+				],
+			},
+		]);
+		expect(visible).toEqual([[{ n: 2 }]]);
+
+		seen.length = 0;
+		await written(first, "UPDATE accounts SET balance = 5 WHERE id = 1; UPDATE accounts SET id = 9007199254740993 WHERE id = 2; DELETE FROM notes");
+		await ship(first, second);
+		expect(seen).toEqual([
+			{
+				cause: "applied",
+				tables: ["accounts", "notes"],
+				rows: [
+					{ table: "accounts", op: "update", key: [1] },
+					{ table: "accounts", op: "delete", key: [2] },
+					{ table: "accounts", op: "insert", key: [9_007_199_254_740_993n] },
+					{ table: "notes", op: "delete", key: [1] },
+				],
+			},
+		]);
+		expect(told).toEqual([]);
+	});
+
+	test("changes that are taken back are reported, on a follower and on a leader that lost the lead", async () => {
+		const first = await leader();
+		const second = await replica();
+		const seen: SqliteChange[] = [];
+		const stop = second.store.subscribe((change) => seen.push(change));
+		await written(first, "INSERT INTO accounts (email) VALUES ('a@example.com')");
+		await written(first, "UPDATE accounts SET balance = 1; INSERT INTO accounts (email) VALUES ('b@example.com')");
+		await ship(first, second);
+		seen.length = 0;
+		await second.store.truncate(2);
+		expect(seen).toEqual([
+			{
+				cause: "undone",
+				tables: ["accounts"],
+				rows: [
+					{ table: "accounts", op: "delete", key: [2] },
+					{ table: "accounts", op: "update", key: [1] },
+				],
+			},
+		]);
+		stop();
+		await second.store.truncate(1);
+		expect(seen.length).toBe(1);
+
+		const lost: SqliteChange[] = [];
+		first.store.subscribe(() => {
+			throw new Error("a listener that fails");
+		});
+		first.store.subscribe((change) => lost.push(change));
+		first.app.exec("DELETE FROM accounts WHERE id = 1");
+		await first.store.saveHardState({ term: 2, votedFor: null, leading: false });
+		expect(lost).toEqual([{ cause: "undone", tables: ["accounts"], rows: [{ table: "accounts", op: "insert", key: [1] }] }]);
+		await first.store.saveHardState({ term: 3, votedFor: null, leading: false });
+		expect(lost.length).toBe(1);
+	});
+
+	test("a crash between the write and the flush is reported at the next start", async () => {
+		const first = await leader();
+		first.app.exec("INSERT INTO accounts (email) VALUES ('a@example.com')");
+		first.store.close();
+		const seen: SqliteChange[] = [];
+		const again = new SqliteLogStore({ database: first.own, exclude: ["trace"], onChange: (change) => seen.push(change) });
+		await again.open();
+		expect(seen).toEqual([{ cause: "undone", tables: ["accounts"], rows: [{ table: "accounts", op: "delete", key: [1] }] }]);
+	});
+
+	for (const pieces of [false, true]) {
+		test(`a snapshot ${pieces ? "in pieces " : ""}is reported as one change of every table`, async () => {
+			const first = await leader();
+			const second = await replica();
+			const seen: SqliteChange[] = [];
+			second.store.subscribe((change) => seen.push(change));
+			await first.store.appendLocal(1, [{ kind: "config", config }]);
+			await written(first, "INSERT INTO accounts (email) VALUES ('a@example.com')");
+			first.store.commit(2);
+			await written(first, "INSERT INTO accounts (email) VALUES ('b@example.com')");
+			if (pieces) await transfer(first, second, 64);
+			else await second.store.install({ ...(await first.store.snapshot(2)), config });
+			expect(seen.map((change) => ({ ...change, tables: change.tables.toSorted() }))).toEqual([
+				{ cause: "snapshot", tables: ["accounts", "folders", "notes"], rows: [] },
+			]);
+			expect(dump(second.app)).toEqual(dump(first.app));
+		});
+	}
 });
 
 describe("leaving the cluster", () => {

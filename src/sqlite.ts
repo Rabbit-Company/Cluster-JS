@@ -113,12 +113,53 @@ export interface SqliteLogStoreOptions {
 	 * Every node of a cluster must set it the same way. Default: `false`.
 	 */
 	blobs?: boolean;
+	/**
+	 * Columns of copied tables that every node keeps for itself, by table, as in `{ sessions: ["last_seen", "hits"] }`.
+	 * A write that touches only such columns is neither recorded nor refused, so every node may make it, and nothing
+	 * the leader sends changes them in a row a node already holds. A row that is new to a node starts with the values
+	 * it had where it was written. A column of the primary key cannot be local, and names that match no table or
+	 * column are skipped. Every node of a cluster must name the same columns. Default: none.
+	 */
+	localColumns?: Record<string, string[]>;
+	/** Called after the store itself changed rows of copied tables. See {@link SqliteChange}. */
+	onChange?: (change: SqliteChange) => void;
+}
+
+/** A value of a column as SQLite holds it. An integer too large for a number comes as a bigint. */
+export type SqliteValue = string | number | bigint | Uint8Array | null;
+
+/** One row the store changed in a copied table. */
+export interface SqliteRowChange {
+	/** The table of the row. */
+	table: string;
+	/** What happened to the row on this node. An update that moved a row to another key comes as a delete and an insert. */
+	op: "insert" | "update" | "delete";
+	/** The primary key of the row, in the order the key names its columns. For a table without a primary key it is the rowid. */
+	key: SqliteValue[];
+}
+
+/**
+ * Rows of copied tables that the store changed on this node, reported once they are visible to every connection.
+ * What your application writes on the leader is not reported, because it made those writes itself.
+ *
+ * - `applied`: changes of the leader arrived. They may not be final yet, and an `undone` follows when they never become final.
+ * - `undone`: changes that never became final were taken back. That includes what this node wrote as leader and did not flush.
+ * - `snapshot`: the copied tables were replaced as a whole. `tables` names all of them and `rows` is empty.
+ */
+export interface SqliteChange {
+	/** Why the rows changed. */
+	cause: "applied" | "undone" | "snapshot";
+	/** The tables whose rows changed. */
+	tables: string[];
+	/** The rows that changed, in the order they changed. */
+	rows: SqliteRowChange[];
 }
 
 interface Table {
 	columns: string[];
 	key: string[];
 	nullable: boolean;
+	local: Set<string>;
 }
 
 interface Scan {
@@ -140,6 +181,8 @@ interface Plan {
 	insert: string;
 	update: string;
 	remove: string;
+	keep: string | null;
+	keepParams: number;
 	key: number[];
 	width: number;
 }
@@ -221,6 +264,18 @@ function bind(literal: unknown, out: unknown[]): void {
 	}
 	if (!/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/u.test(literal)) throw new Error("A value in the entry is not an SQL literal");
 	out.push(2, literal);
+}
+
+function decode(literal: string): SqliteValue {
+	if (literal === "NULL") return null;
+	const first = literal.charCodeAt(0);
+	if (first === 39) return literal.slice(1, -1).replaceAll("''", "'");
+	if (first === 88) return fromHex(literal.slice(2, -1));
+	if (/^-?\d+$/u.test(literal)) {
+		const number = Number(literal);
+		return Number.isSafeInteger(number) ? number : BigInt(literal);
+	}
+	return Number(literal);
 }
 
 function value(position: number): string {
@@ -343,6 +398,8 @@ export class SqliteLogStore implements LogStore {
 	#installer: Installer | null = null;
 	#opened = false;
 	#closed = false;
+	#collector: SqliteRowChange[] | null = null;
+	readonly #listeners = new Set<(change: SqliteChange) => void>();
 
 	/**
 	 * Creates a store on a connection. Nothing is read or written before {@link open}, which the node calls.
@@ -389,6 +446,20 @@ export class SqliteLogStore implements LogStore {
 		return [...this.#tables.keys()];
 	}
 
+	/**
+	 * Calls a listener after the store itself changed rows of copied tables, next to `onChange`.
+	 * Use it to bring caches and whatever else you derive from the tables in line with them.
+	 *
+	 * @param listener - Receives every change from now on.
+	 * @returns A function that removes the listener.
+	 */
+	subscribe(listener: (change: SqliteChange) => void): () => void {
+		this.#listeners.add(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
+	}
+
 	async open(): Promise<LogState> {
 		this.#db.exec("PRAGMA journal_mode = WAL");
 		this.#db.exec("PRAGMA busy_timeout = 0");
@@ -397,7 +468,7 @@ export class SqliteLogStore implements LogStore {
 		this.#installer = null;
 		this.#dropStage(this.#stageFile());
 		const configs: Array<{ index: number; config: ClusterConfig }> = [];
-		await this.#locked(() => {
+		const undone = await this.#locked(() => {
 			this.#db.exec(
 				`CREATE TABLE IF NOT EXISTS cluster_control (
 					id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -424,8 +495,14 @@ export class SqliteLogStore implements LogStore {
 			}
 			this.#installTriggers();
 			this.#setMode(MODE_APPLYING);
-			this.#discardPending();
+			const rows = this.#collect();
+			try {
+				this.#discardPending();
+			} finally {
+				this.#collector = null;
+			}
 			this.#setMode(MODE_FOLLOWING);
+			return rows;
 		});
 		const control = this.#all("SELECT term, voted_for, snapshot_index, snapshot_term, snapshot_config, commit_index FROM cluster_control")[0] as {
 			term: number;
@@ -447,6 +524,7 @@ export class SqliteLogStore implements LogStore {
 			configs.push({ index: row.idx, config: this.#parseConfig(decoder.decode(row.data)) });
 		}
 		this.#opened = true;
+		this.#report("undone", undone);
 		return {
 			hardState: { ...this.#hardState },
 			snapshotIndex: this.#snapshotIndex,
@@ -461,18 +539,25 @@ export class SqliteLogStore implements LogStore {
 
 	async saveHardState(state: HardState): Promise<void> {
 		this.#endInstall();
-		await this.#locked(
+		const undone = await this.#locked(
 			() => {
-				if (!state.leading) {
-					this.#setMode(MODE_APPLYING);
-					this.#discardPending();
+				const rows = this.#collect();
+				try {
+					if (!state.leading) {
+						this.#setMode(MODE_APPLYING);
+						this.#discardPending();
+					}
+				} finally {
+					this.#collector = null;
 				}
 				this.#run("UPDATE cluster_control SET term = ?, voted_for = ?, mode = ?", state.term, state.votedFor, state.leading ? MODE_LEADING : MODE_FOLLOWING);
+				return rows;
 			},
 			() => {
 				this.#hardState = { ...state };
 			},
 		);
+		this.#report("undone", undone);
 	}
 
 	async tail(): Promise<{ lastIndex: number; lastTerm: number }> {
@@ -519,11 +604,15 @@ export class SqliteLogStore implements LogStore {
 	async append(entries: Entry[]): Promise<void> {
 		if (entries.length === 0) return;
 		this.#endInstall();
-		await this.#locked(
+		const applied = await this.#locked(
 			() => {
-				const state = { last: this.#lastIndex, open: this.#openGroup };
-				this.#setMode(MODE_APPLYING);
-				for (const entry of entries) this.#appendEntry(entry, state);
+				const state = { last: this.#lastIndex, open: this.#openGroup, rows: this.#collect() };
+				try {
+					this.#setMode(MODE_APPLYING);
+					for (const entry of entries) this.#appendEntry(entry, state);
+				} finally {
+					this.#collector = null;
+				}
 				this.#setMode(this.#hardState.leading ? MODE_LEADING : MODE_FOLLOWING);
 				this.#saveCommitIndex();
 				return state;
@@ -534,29 +623,35 @@ export class SqliteLogStore implements LogStore {
 				this.#openGroup = state.open;
 			},
 		);
+		this.#report("applied", applied.rows);
 	}
 
 	async truncate(from: number): Promise<void> {
 		if (from <= this.#snapshotIndex) throw new Error(`Entry ${from} is already part of the snapshot`);
 		if (from > this.#lastIndex) return;
 		this.#endInstall();
-		await this.#locked(
+		const undone = await this.#locked(
 			() => {
 				this.#setMode(MODE_APPLYING);
-				let completing = false;
-				for (let index = this.#lastIndex; index >= from; index -= 1) {
-					const flag = this.#flagAt(index);
-					if (flag === FLAG_FINAL) {
-						completing = true;
-						this.#applyStored(index, true);
-					} else if (flag === FLAG_PART) {
-						if (completing) this.#applyStored(index, true);
-					} else {
-						completing = false;
+				const rows = this.#collect();
+				try {
+					let completing = false;
+					for (let index = this.#lastIndex; index >= from; index -= 1) {
+						const flag = this.#flagAt(index);
+						if (flag === FLAG_FINAL) {
+							completing = true;
+							this.#applyStored(index, true);
+						} else if (flag === FLAG_PART) {
+							if (completing) this.#applyStored(index, true);
+						} else {
+							completing = false;
+						}
 					}
-				}
-				for (let index = from - 1; completing && index > this.#snapshotIndex && this.#flagAt(index) === FLAG_PART; index -= 1) {
-					this.#applyStored(index, true);
+					for (let index = from - 1; completing && index > this.#snapshotIndex && this.#flagAt(index) === FLAG_PART; index -= 1) {
+						this.#applyStored(index, true);
+					}
+				} finally {
+					this.#collector = null;
 				}
 				this.#run("DELETE FROM cluster_log WHERE idx >= ?", from);
 				this.#setMode(this.#hardState.leading ? MODE_LEADING : MODE_FOLLOWING);
@@ -564,14 +659,15 @@ export class SqliteLogStore implements LogStore {
 				this.#saveCommitIndex();
 				let start = 0;
 				for (let index = from - 1; index > this.#snapshotIndex && this.#flagAt(index) === FLAG_PART; index -= 1) start = index;
-				return start;
+				return { start, rows };
 			},
-			(open) => {
-				this.#openGroup = open;
+			(done) => {
+				this.#openGroup = done.start;
 				this.#readTail();
 				this.#epoch += 1;
 			},
 		);
+		this.#report("undone", undone.rows);
 	}
 
 	commit(index: number): void {
@@ -1022,6 +1118,30 @@ export class SqliteLogStore implements LogStore {
 		return this.#statement(sql).run(...params);
 	}
 
+	#collect(): SqliteRowChange[] | null {
+		this.#collector = this.#options.onChange || this.#listeners.size > 0 ? [] : null;
+		return this.#collector;
+	}
+
+	#report(cause: SqliteChange["cause"], rows: SqliteRowChange[] | null): void {
+		if (cause !== "snapshot" && (!rows || rows.length === 0)) return;
+		if (!this.#options.onChange && this.#listeners.size === 0) return;
+		const tables = cause === "snapshot" ? [...this.#tables.keys()] : [...new Set((rows as SqliteRowChange[]).map((row) => row.table))];
+		const change: SqliteChange = { cause, tables, rows: rows ?? [] };
+		try {
+			this.#options.onChange?.(change);
+		} catch {}
+		for (const listener of this.#listeners) {
+			try {
+				listener(change);
+			} catch {}
+		}
+	}
+
+	#note(name: string, op: SqliteRowChange["op"], key: number[], literals: string[]): void {
+		(this.#collector as SqliteRowChange[]).push({ table: name, op, key: key.map((position) => decode(literals[position] as string)) });
+	}
+
 	async #locked<T>(work: () => T, apply?: (result: T) => void): Promise<T> {
 		const deadline = Date.now() + this.#busyTimeout;
 		for (;;) {
@@ -1205,12 +1325,30 @@ export class SqliteLogStore implements LogStore {
 					}>) {
 						this.#db.exec(`DROP TRIGGER ${quoteName(row.name)}`);
 					}
-					for (const name of this.#tables.keys()) this.#db.exec(`DELETE FROM main.${quoteName(name)}`);
+					const kept: string[] = [];
+					for (const [name, table] of this.#tables) {
+						const target = `main.${quoteName(name)}`;
+						const local = (installer.tables.get(name) ?? []).filter((column) => table.local.has(column));
+						if (local.length > 0) {
+							const stash = quoteName(`cluster_keep_${kept.length}`);
+							const key = table.key.map(quoteName);
+							const source = table.key.map((column) => (column === "rowid" ? 'rowid AS "rowid"' : quoteName(column)));
+							this.#db.exec(`CREATE TABLE cluster_stage.${stash} AS SELECT ${[...source, ...local.map(quoteName)].join(", ")} FROM ${target}`);
+							this.#db.exec(`CREATE INDEX cluster_stage.${quoteName(`cluster_keep_${kept.length}_key`)} ON ${stash} (${key.join(", ")})`);
+							kept.push(
+								`UPDATE ${target} SET ${local.map((column) => `${quoteName(column)} = kept.${quoteName(column)}`).join(", ")} FROM cluster_stage.${stash} AS kept WHERE ${key
+									.map((column) => `${target}.${column} ${table.nullable ? "IS" : "="} kept.${column}`)
+									.join(" AND ")}`,
+							);
+						}
+						this.#db.exec(`DELETE FROM ${target}`);
+					}
 					for (const [name, columns] of installer.tables) {
 						if (!this.#tables.has(name)) throw new Error(`The snapshot holds table ${name}, which this node does not copy. Upgrade this node`);
 						const names = columns.map(quoteName).join(", ");
 						this.#db.exec(`INSERT OR REPLACE INTO main.${quoteName(name)} (${names}) SELECT ${names} FROM cluster_stage.${quoteName(name)} ORDER BY _rowid_`);
 					}
+					for (const restore of kept) this.#db.exec(restore);
 					const sequences = this.#db.prepare("SELECT name, seq FROM cluster_stage.cluster_sequences").all() as Array<{ name: string; seq: number }>;
 					for (const row of sequences) {
 						if (!this.#tables.has(row.name)) continue;
@@ -1266,6 +1404,7 @@ export class SqliteLogStore implements LogStore {
 					this.#openGroup = this.#findOpenGroup();
 				},
 			);
+			this.#report("snapshot", null);
 		} finally {
 			this.#dropStage(installer.file);
 			if (small) {
@@ -1569,13 +1708,16 @@ export class SqliteLogStore implements LogStore {
 		if (op === OP_INSERT) {
 			if (!isLiterals(next, plan.width)) throw new Error(`An insert into ${name} does not match its columns`);
 			for (const literal of next) bind(literal, params);
-			this.#run(plan.insert, ...params);
+			const kept = plan.keep ? (this.#run(plan.keep, ...params.slice(0, plan.keepParams)) as { changes?: number | bigint }) : null;
+			if (!kept || Number(kept.changes) === 0) this.#run(plan.insert, ...params);
+			if (this.#collector) this.#note(name, "insert", plan.key, next);
 			return;
 		}
 		if (!isLiterals(old, plan.width)) throw new Error(`A change to ${name} does not match its columns`);
 		if (op === OP_DELETE) {
 			for (const position of plan.key) bind(old[position], params);
 			this.#run(plan.remove, ...params);
+			if (this.#collector) this.#note(name, "delete", plan.key, old);
 			return;
 		}
 		if (op !== OP_UPDATE || !isLiterals(next, plan.width)) throw new Error(`A change to ${name} is of an unknown kind`);
@@ -1584,6 +1726,13 @@ export class SqliteLogStore implements LogStore {
 		for (const position of plan.key) bind(old[position], params);
 		const result = this.#run(plan.update, ...params) as { changes?: number | bigint };
 		if (!result || Number(result.changes) === 0) this.#run(plan.insert, ...params.slice(0, values));
+		if (!this.#collector) return;
+		if (plan.key.every((position) => old[position] === next[position])) {
+			this.#note(name, "update", plan.key, next);
+			return;
+		}
+		this.#note(name, "delete", plan.key, old);
+		this.#note(name, "insert", plan.key, next);
 	}
 
 	#plan(name: string, columns: string[]): Plan {
@@ -1606,10 +1755,17 @@ export class SqliteLogStore implements LogStore {
 		const names = columns.map(quoteName);
 		const target = quoteName(name);
 		const where = key.map((position, offset) => `${names[position]} IS ${value(columns.length + offset)}`).join(" AND ");
+		const copied = columns.map((_, position) => position).filter((position) => !table.local.has(columns[position] as string));
+		const set = copied.map((position) => `${names[position]} = ${value(position)}`).join(", ");
 		const plan: Plan = {
 			insert: `INSERT OR REPLACE INTO ${target} (${names.join(", ")}) VALUES (${columns.map((_, position) => value(position)).join(", ")})`,
-			update: `UPDATE OR REPLACE ${target} SET ${names.map((column, position) => `${column} = ${value(position)}`).join(", ")} WHERE ${where}`,
+			update: `UPDATE OR REPLACE ${target} SET ${set} WHERE ${where}`,
 			remove: `DELETE FROM ${target} WHERE ${key.map((position, offset) => `${names[position]} IS ${value(offset)}`).join(" AND ")}`,
+			keep:
+				copied.length < columns.length
+					? `UPDATE OR REPLACE ${target} SET ${set} WHERE ${key.map((position) => `${names[position]} IS ${value(position)}`).join(" AND ")}`
+					: null,
+			keepParams: (Math.max(...copied) + 1) * 2,
 			key,
 			width: columns.length,
 		};
@@ -1648,7 +1804,20 @@ export class SqliteLogStore implements LogStore {
 				columns.unshift("rowid");
 				key = ["rowid"];
 			}
-			tables.set(item.name, { columns, key, nullable });
+			const local = new Set((this.#options.localColumns?.[item.name] ?? []).filter((column) => columns.includes(column)));
+			for (const column of key) {
+				if (local.has(column)) {
+					throw new ClusterError("invalid", `Column ${column} of table ${item.name} is part of its primary key, so it cannot be local`);
+				}
+			}
+			tables.set(item.name, { columns, key, nullable, local });
+			const copied =
+				local.size > 0
+					? ` OF ${columns
+							.filter((column) => !local.has(column))
+							.map(quoteName)
+							.join(", ")}`
+					: "";
 			const target = quoteName(item.name);
 			const label = quoteText(item.name);
 			const guard = "SELECT RAISE(ABORT, 'cluster: this node does not lead, send the write to the leader') WHERE (SELECT mode FROM cluster_control) <> 2;";
@@ -1663,7 +1832,7 @@ export class SqliteLogStore implements LogStore {
 				);
 			};
 			trigger("i", "INSERT", record(OP_INSERT, "NULL", image("NEW")));
-			trigger("u", "UPDATE", record(OP_UPDATE, image("OLD"), image("NEW")));
+			trigger("u", `UPDATE${copied}`, record(OP_UPDATE, image("OLD"), image("NEW")));
 			trigger("d", "DELETE", record(OP_DELETE, image("OLD"), "NULL"));
 		}
 		if (wanted) {

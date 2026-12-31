@@ -57,7 +57,7 @@ export interface Roster {
 
 /** Something that happened on a mesh. */
 export type MeshEvent =
-	| { type: "connected"; id: string; outbound: boolean }
+	| { type: "connected"; id: string; outbound: boolean; info?: Record<string, string> }
 	| { type: "disconnected"; id: string; reason: string }
 	| { type: "rejected"; id?: string; address?: string; reason: string }
 	| { type: "roster"; roster: Roster };
@@ -74,6 +74,8 @@ export interface MeshPeerStatus {
 	outbound?: boolean;
 	/** The last measured round trip in milliseconds. */
 	roundTrip?: number;
+	/** What the member last told about itself with `info`. It stays after the connection dropped and is gone after a restart of this mesh. */
+	info?: Record<string, string>;
 }
 
 /** What a mesh reports about itself. */
@@ -103,6 +105,12 @@ export interface MeshOptions {
 	listen?: { port: number; hostname?: string };
 	/** The members known from an earlier run or from `joinCluster`. A mesh attached to a node takes them from the node. */
 	roster?: Roster;
+	/**
+	 * What this member tells every other member about itself when a connection opens, such as a name and the version
+	 * of your application. The others find it in `status().peers` and in the `connected` event. At most 16 entries of
+	 * text, with names of up to 32 characters and values of up to 128.
+	 */
+	info?: Record<string, string>;
 	/** Called for every cluster message, when nothing is attached. */
 	onMessage?: (from: string, message: Message) => void;
 	/** Called for everything that happens on the mesh. Save the roster of a `roster` event to pass it back at the next start. */
@@ -160,6 +168,9 @@ const PROTOCOL = 1;
 const ALPN = "cluster/1";
 const GROUPS = "X25519MLKEM768:X25519:P-384";
 const EARLY_FRAME_BYTES = 16 * 1024;
+const INFO_ENTRIES = 16;
+const INFO_NAME = 32;
+const INFO_VALUE = 128;
 const JOIN_CODE_PREFIX = "cj1";
 const JOIN_SECRET_BYTES = 16;
 const EMPTY = new Uint8Array(0);
@@ -212,6 +223,16 @@ function positive(value: number | undefined, fallback: number, name: string): nu
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readInfo(value: unknown): Record<string, string> | undefined {
+	if (!isRecord(value)) return undefined;
+	const entries = Object.entries(value);
+	if (entries.length > INFO_ENTRIES) return undefined;
+	for (const [name, text] of entries) {
+		if (name.length === 0 || name.length > INFO_NAME || typeof text !== "string" || text.length > INFO_VALUE) return undefined;
+	}
+	return Object.fromEntries(entries) as Record<string, string>;
 }
 
 function isLabel(value: unknown): value is string {
@@ -362,6 +383,7 @@ interface Link {
 
 interface Peer {
 	member: Member;
+	info?: Record<string, string>;
 	link: Link | null;
 	dialing: Link | null;
 	timer: ReturnType<typeof setTimeout> | null;
@@ -419,6 +441,7 @@ export class Mesh {
 	readonly transport: Transport;
 
 	readonly #options: MeshOptions;
+	readonly #hello: Buffer;
 	readonly #connectTimeout: number;
 	readonly #idleTimeout: number;
 	readonly #pingInterval: number;
@@ -458,7 +481,14 @@ export class Mesh {
 		const actual = toBase64Url(sha256(certificateDer(options.identity.certificate)));
 		if (actual !== options.identity.fingerprint) throw new ClusterError("invalid", "The fingerprint does not belong to the certificate of the identity");
 		if (options.roster !== undefined && !isRoster(options.roster)) throw new ClusterError("invalid", "The roster is not well formed");
+		if (options.info !== undefined && !readInfo(options.info)) {
+			throw new ClusterError("invalid", "info holds at most 16 entries of text, with names of up to 32 characters and values of up to 128");
+		}
 		this.#options = options;
+		this.#hello = frame(
+			FRAME.hello,
+			json(options.info === undefined ? { protocol: PROTOCOL, id: options.id } : { protocol: PROTOCOL, id: options.id, info: readInfo(options.info) }),
+		);
 		this.id = options.id;
 		this.fingerprint = options.identity.fingerprint;
 		this.#connectTimeout = positive(options.connectTimeout, 5000, "connectTimeout");
@@ -723,6 +753,7 @@ export class Mesh {
 		for (const peer of this.#peers.values()) {
 			const status: MeshPeerStatus = { id: peer.member.id, connected: peer.link !== null };
 			if (peer.member.address !== undefined) status.address = peer.member.address;
+			if (peer.info) status.info = { ...peer.info };
 			if (peer.link) {
 				status.outbound = peer.link.outbound;
 				if (peer.link.roundTrip !== undefined) status.roundTrip = peer.link.roundTrip;
@@ -825,7 +856,7 @@ export class Mesh {
 				return;
 			}
 			link.greeted = true;
-			this.#write(link, frame(FRAME.hello, json({ protocol: PROTOCOL, id: this.id })));
+			this.#write(link, this.#hello);
 		});
 	}
 
@@ -931,7 +962,7 @@ export class Mesh {
 		}
 	}
 
-	#establish(link: Link, id: string): void {
+	#establish(link: Link, id: string, info: Record<string, string> | undefined): void {
 		const peer = this.#peers.get(id);
 		if (!peer) {
 			this.#close(link, "removed");
@@ -953,7 +984,14 @@ export class Mesh {
 			current.expected = null;
 			this.#close(current, "replaced");
 		}
-		this.#emit({ type: "connected", id, outbound: link.outbound });
+		const event: MeshEvent = { type: "connected", id, outbound: link.outbound };
+		if (info) {
+			peer.info = info;
+			event.info = { ...info };
+		} else {
+			delete peer.info;
+		}
+		this.#emit(event);
 		this.#write(link, frame(FRAME.roster, json(this.#roster)));
 	}
 
@@ -1054,7 +1092,7 @@ export class Mesh {
 		const value = parseJson(payload);
 		if (link.outbound) {
 			if (type === FRAME.hello && isRecord(value) && value.protocol === PROTOCOL && value.id === link.expected) {
-				this.#establish(link, link.expected as string);
+				this.#establish(link, link.expected as string, readInfo(value.info));
 				return;
 			}
 			const reason = type === FRAME.reject && isRecord(value) && typeof value.reason === "string" ? value.reason.slice(0, 64) : "protocol";
@@ -1094,8 +1132,8 @@ export class Mesh {
 				this.#refuse(link, "duplicate");
 				return;
 			}
-			this.#write(link, frame(FRAME.hello, json({ protocol: PROTOCOL, id: this.id })));
-			this.#establish(link, peer.member.id);
+			this.#write(link, this.#hello);
+			this.#establish(link, peer.member.id, readInfo(value.info));
 			return;
 		}
 		if (type === FRAME.join && !link.busy) {

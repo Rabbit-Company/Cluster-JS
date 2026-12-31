@@ -152,6 +152,42 @@ describe("connections", () => {
 		await until(() => b.received.length === 20, "every message");
 	});
 
+	test("members tell each other what they are, and it stays known after the connection dropped", async () => {
+		const a = await side("a", { info: { name: "Ljubljana", version: "1.4.0" } });
+		const b = await side("b", { info: { name: "Maribor ž", version: "1.5.0" } });
+		const c = await side("c");
+		introduce(a, b, c);
+		await until(() => connected(a, b) && connected(a, c) && connected(b, c), "the connections");
+		const peer = (from: Side, id: string) => from.mesh.status().peers.find((item) => item.id === id);
+		expect(peer(a, "b")?.info).toEqual({ name: "Maribor ž", version: "1.5.0" });
+		expect(peer(b, "a")?.info).toEqual({ name: "Ljubljana", version: "1.4.0" });
+		expect(peer(c, "a")?.info).toEqual({ name: "Ljubljana", version: "1.4.0" });
+		expect(peer(a, "c")?.info).toBeUndefined();
+		expect(a.events.find((event) => event.type === "connected" && event.id === "b")).toMatchObject({ info: { name: "Maribor ž", version: "1.5.0" } });
+		expect(a.events.find((event) => event.type === "connected" && event.id === "c")).not.toHaveProperty("info");
+
+		await b.mesh.stop();
+		await until(() => peer(a, "b")?.connected === false, "the drop");
+		expect(peer(a, "b")?.info).toEqual({ name: "Maribor ž", version: "1.5.0" });
+
+		const again = await side("b", { info: { name: "Maribor ž", version: "1.6.0" } }, b.identity);
+		introduce(a, again, c);
+		await until(() => connected(a, again), "the new connection");
+		expect(peer(a, "b")?.info).toEqual({ name: "Maribor ž", version: "1.6.0" });
+	});
+
+	test("what a member tells about itself has to be short text", async () => {
+		const identity = await generateIdentity("a");
+		const refused = (info: unknown) => () => new Mesh({ id: "a", identity, info: info as Record<string, string> });
+		expect(refused({ name: 5 })).toThrow(ClusterError);
+		expect(refused({ "": "x" })).toThrow(ClusterError);
+		expect(refused({ name: "x".repeat(129) })).toThrow(ClusterError);
+		expect(refused({ ["n".repeat(33)]: "x" })).toThrow(ClusterError);
+		expect(refused(Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`k${index}`, "v"])))).toThrow(ClusterError);
+		expect(refused(["x"])).toThrow(ClusterError);
+		expect(refused(Object.fromEntries(Array.from({ length: 16 }, (_, index) => [`k${index}`.padEnd(32, "ž"), "ž".repeat(128)])))).not.toThrow();
+	});
+
 	test("a member that cannot be reached dials out", async () => {
 		const a = await side("a");
 		const b = await side("b", { listen: undefined });

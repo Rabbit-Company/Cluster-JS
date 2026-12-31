@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2027-01-01
+
+### Added
+
+- `localColumns` for `SqliteLogStore`. Columns named there stay with each node inside a copied table. A write that touches only them is neither recorded nor refused, a row that is new to a node starts with the values it had where it was written, and nothing the leader sends changes them afterwards, including a snapshot and a write that is undone.
+- `onChange` and `subscribe` for `SqliteLogStore`, which report the rows the store itself changed in copied tables. That covers what arrived from the leader, what was undone and a snapshot that replaced the tables. Each row comes with its table, its primary key and what happened to it, so an application can keep caches in line with the tables.
+- `info` for `Mesh`. A member tells the others a few short texts about itself, such as a name and the version of the application, and they find it in `status().peers` and in the `connected` event.
+
 ## [0.3.1] - 2026-12-29
 
 ### Fixed

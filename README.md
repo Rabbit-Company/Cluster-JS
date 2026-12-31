@@ -355,6 +355,45 @@ Values are copied exactly, including integers beyond 2^53, floating point number
 
 One rule comes with it: use `ON CONFLICT DO UPDATE` and not `INSERT OR REPLACE`. SQLite removes the replaced row without telling any trigger unless `PRAGMA recursive_triggers` is on, so the store could not put it back if the write is undone.
 
+### Columns a node keeps for itself
+
+Some columns of a copied table belong to the node and not to the cluster, such as when a session was last seen or how often a row was read. Name them in `localColumns` and every node keeps its own value:
+
+```ts
+const store = new SqliteLogStore({
+	database,
+	localColumns: { sessions: ["last_seen", "hits"] },
+});
+```
+
+- A write that touches only local columns is neither recorded nor refused. A follower may make it, and on the leader it costs no log entry.
+- A write that also touches a copied column is a normal write. It needs the leader, and the followers take its copied columns and leave their local ones as they are.
+- A row that is new to a node starts with the values it had where it was written. After that nothing the leader sends changes them, and neither does a snapshot or a write that is undone.
+- A column of the primary key cannot be local. Names that match no table or column are skipped, so the option may name a column that a later migration adds.
+
+Every node must name the same columns. A node that treats a column as local never takes the leader's value for it, and a node that does not sends it with every update.
+
+### Following what changed
+
+Followers get their rows from the store and not from your application, so none of your code runs when they change. `onChange` and `store.subscribe` tell you about it, so a cache or anything else you build from the tables can follow:
+
+```ts
+const stop = store.subscribe((change) => {
+	if (change.tables.includes("sites")) sites.reload();
+	for (const row of change.rows) {
+		if (row.table === "sessions") sessions.delete(row.key[0]);
+	}
+});
+```
+
+| Cause      | Meaning                                                                                                     |
+| ---------- | ----------------------------------------------------------------------------------------------------------- |
+| `applied`  | Changes of the leader arrived. They may not be final yet                                                    |
+| `undone`   | Changes that never became final were taken back, including what this node wrote as leader and never flushed |
+| `snapshot` | The copied tables were replaced as a whole. `tables` names all of them and `rows` is empty                  |
+
+Every row comes with its table, its primary key and whether it was inserted, updated or deleted on this node. The listener runs after the change is committed, so it finds the new rows on any connection. What your application writes on the leader is not reported, because it made those writes itself, and writes to local columns are not reported either.
+
 ### New and returning nodes
 
 A node that joins, or that was away for longer than the leader's log reaches back, gets the tables from the leader. They travel in pieces of about `maxBatchBytes`, so a database of any size gets across and neither side holds more than one piece in memory.
@@ -399,6 +438,8 @@ A store that opens the database later starts a new log, so the database can beco
 | `maxEntryBytes` | 4 MiB   | The largest log entry. A bigger transaction travels in several that apply together  |
 | `busyTimeout`   | 10000   | Milliseconds the store waits for another connection to finish its write             |
 | `blobs`         | `false` | Keeps the index of the files that `ClusterBlobs` copies, see below                  |
+| `localColumns`  |         | Columns of copied tables that every node keeps for itself, by table                 |
+| `onChange`      |         | Called after the store changed rows of copied tables                                |
 
 ## The mesh
 
@@ -508,10 +549,21 @@ mesh.publish("cache", new TextEncoder().encode("user:42"));
 
 `mesh.status()` lists every member with its connection state and measured round trip, and `onEvent` reports `connected`, `disconnected`, `rejected` and `roster`.
 
+A member can say what it is with `info`, a few short texts such as a name and the version of your application. The other members find it in `mesh.status().peers` and in the `connected` event, and it stays known after the connection dropped:
+
+```ts
+const mesh = new Mesh({ id: "mail-1", identity, listen: { port: 8026 }, info: { name: "Ljubljana", version: "1.4.0" } });
+
+for (const peer of mesh.status().peers) console.log(peer.id, peer.info?.version, peer.connected);
+```
+
+It is what a member says about itself. Use it to show the cluster to people and to compare versions before an upgrade, and keep deciding whom to trust by the fingerprint alone.
+
 | Option                  | Default | Meaning                                                                                 |
 | ----------------------- | ------- | --------------------------------------------------------------------------------------- |
 | `listen`                |         | The port and hostname to accept connections on                                          |
 | `roster`                |         | The members known from an earlier run or from `joinCluster`                             |
+| `info`                  |         | What this member tells the others about itself, such as a name and a version            |
 | `connectTimeout`        | 5000    | Milliseconds a connection may take to open and to prove who it is                       |
 | `idleTimeout`           | 10000   | Milliseconds of silence after which a connection is dropped                             |
 | `pingInterval`          | 2000    | Milliseconds between pings                                                              |
